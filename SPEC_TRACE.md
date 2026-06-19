@@ -119,3 +119,52 @@ Latency under 120-thread load: p50 20ms / p95 28ms / 1543 req/s (the p50 is glob
 under synthetic hammering, far above human-paced use). **Remaining production notes** (not bugs):
 per-learner locks would raise concurrent throughput; the in-memory event log would be persisted +
 truncated in production (it is the harness audit trail, kept whole in the slice).
+
+---
+
+# Speech layer (Stage 1) → module map
+
+The speech layer extends (does not duplicate) the existing app. The GPL deterministic
+core lives in a **separate, process-isolated `speech/` package**; the app reaches it only
+via `subprocess` (`speech.cli`). Licenses: [LICENSES_SPEECH.md](LICENSES_SPEECH.md).
+
+| Spec § (speech) / methodology | Directive | Module(s) | Test |
+|---|---|---|---|
+| §1 capture | getUserMedia/MediaRecorder/AudioWorklet @16kHz mono, push-to-talk, hi-fi mode, optional Silero VAD | `app/web/recorder.js`; `app/web/speech.css` | (browser; fixture-driven `scripts/speech_e2e.py`) |
+| §1 contracts | audio-artifact + recording-event schema integrated w/ existing event/attempt schema | `app/contracts/audio.py`; new `EventType.*` (RECORDING_CAPTURED, SPEECH_ANALYZED, RERECORD, AUDIO_DISCARDED, FEEDBACK_DEGRADED, CONSENT_GIVEN, PHONEME_GATE_BLOCKED) | `test_speech_contracts.py` |
+| §2 ASR | transcript + word alignment + confidence; scripted (target-text) provider; optional gated faster-whisper; never a hard gate | `speech/asr.py` | `test_speech_asr.py` |
+| §4 / 0.1 fluency | de Jong & Wempe syllable-nuclei on Parselmouth → speech/articulation rate, silent pauses, runs, F0 contour | `speech/fluency.py` (GPL-isolated) | `test_speech_fluency.py` |
+| §4 / 0.1 pause location | mid- vs end-clause pause labelling; filled-pause + repair detection | `speech/clauses.py` (rule-based; spaCy-es drop-in) | `test_speech_fluency.py` |
+| §3 / 4.2 pronunciation | word/utterance intelligibility-calibrated; multi-dialect (seseo/distinción, yeísmo, /s/-aspiration) accepted; functional-load weighting; prosody-first | `speech/pronunciation.py` | `test_speech_pron.py` |
+| §3 phoneme (Stage 2) | wav2vec2-xlsr-espeak → GOP → GOPT/E2E-R; OFF behind feature flag + benchmark gate | `speech/pronunciation.score_phonemes_gop` (scaffold); `session.phoneme_gate` | `test_speech_eval.py`, `test_speech_e2e.py` |
+| §5 / 4.5 feedback | route real scores through the EXISTING deterministic CF gate: one item, deferred-to-debrief, prosody-first, recasts/prompts; grounded wording; degrade to encouragement + re-record on low confidence | `app/api/session.speech_record` + `app/production/feedback.py` | `test_speech_e2e.py` |
+| §5 modified-output | re-record + compare (closes the loop) | `app/api/session.speech_rerecord` | `test_speech_e2e.py` |
+| §5 / adaptive phon-KC | confidence-gated per-KC outcomes → existing BKT/Elo + FSRS PHONOLOGICAL_CONTRAST KCs | `app/api/session._update_phon_kc`; 4 new phon KCs in `app/data/curriculum.py` | `test_speech_e2e.py` |
+| §6 privacy | consent; features-not-audio default (raw discarded); retention/minors; GDPR Art.9 note | `speech/privacy.py`; `app/api/session.speech_*` (unlink + AUDIO_DISCARDED) | `test_speech_eval.py`, `test_speech_e2e.py` |
+| §6 eval / gate | PCC/Spearman/MSE; dialect false-positive rate; BenchmarkGate blocks phoneme scores until thresholds | `speech/eval.py` | `test_speech_eval.py` |
+| §6 GPL isolation | de Jong/Parselmouth in a separate process; app never links GPL | `speech/cli.py` (boundary); `app/speech_adapter.py` (subprocess) | verified: `app.speech_adapter` does not import parselmouth |
+
+## Speech-layer deviations (justified)
+1. **spaCy-es replaced by a rule-based clause segmenter** — spaCy will not build on this Python 3.9/platform
+   (no wheel; build fails). `speech/clauses.py` uses a deterministic conjunction/punctuation segmenter for
+   mid- vs end-clause pause location; spaCy-es is a drop-in upgrade behind the same interface. No spec
+   directive is unmet (pause location is computed and tested).
+2. **faster-whisper / large-v3 not downloaded (~3GB, no GPU)** — the **scripted provider** (target-text
+   constrained, the correct approach for read-aloud/shadowing per §2) is the active path; the faster-whisper
+   adapter is wired, MIT, and lazy/gated by `SPEECH_ASR_MODEL`. ASR is never a hard gate.
+3. **Commercial pronunciation oracle inactive (no API key)** — `OracleAdapter` is key-gated and off; the
+   deterministic intelligibility-calibrated word/utterance scorer is the active path; phoneme scores stay OFF
+   behind the feature flag + benchmark gate regardless (Stage 2).
+4. **Real-mic browser E2E not run (no connected browser/mic)** — the real-audio pipeline was validated
+   end-to-end over live HTTP with **WAV fixtures** (`scripts/speech_e2e.py`), which §6 / the goal explicitly
+   permits where no live mic is available. The capture UI (`recorder.js`) is written and served but not mic-tested here.
+5. **Synthetic WAV fixtures** stand in for real L2-Spanish recordings (none available without recordings); they
+   verify the deterministic measurement plumbing (exact syllable/pause counts), NOT absolute pronunciation
+   quality — which requires the Stage-2 Spanish human-rater benchmark (the gate that unlocks phoneme scores).
+
+## Speech-layer known gaps (Stage 2)
+- The open Spanish **phoneme GOP scorer** (wav2vec2-xlsr-53-espeak-cv-ft → GOP → GOPT/E2E-R head) is scaffolded
+  but not built; user-facing phoneme scores stay gated until a **Spanish human-rater benchmark** reaches
+  phoneme PCC ≥ 0.6 / utterance ≥ 0.7 with near-zero dialect false positives.
+- Richer pitch-contour visuals (native-model overlay, per-phoneme colour) and acoustic disfluency detection.
+- On-device whisper.cpp + Silero ONNX for an offline/private mode.

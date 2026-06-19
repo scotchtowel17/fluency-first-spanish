@@ -97,11 +97,43 @@ The LLM is **behind** the deterministic layers (adaptive-layer D/E; methodology 
    measured fluency + hours toward FSI + proximal/distal goals + the anti-gaming triangulation panel and any
    divergence flags from the eval layer.
 
+## Speech layer (Stage 1) — deterministic measurement core, GPL-isolated
+
+The speech layer adds real-audio recording, analysis, and calibrated feedback, wired into the existing
+production/feedback loop. It keeps **deterministic measurement as the source of truth** and uses any LLM only
+to word feedback (the spec's central anti-hallucination principle).
+
+```
+[browser] recorder.js : getUserMedia + AudioWorklet (16k mono WAV) + hi-fi mode + pitch/pace/stress visuals
+   → POST /api/speech/{learner}/record  (consent-gated; raw audio discarded after analysis)
+[app] session.speech_record  →  app/speech_adapter.analyze_recording  ──subprocess──►  [speech/ process, GPL]
+                                                                                          speech.cli → pipeline:
+   ┌──────────────────────────────────────────────────────────────────────────────────────────────────────┐
+   │ fluency.py (de Jong/Parselmouth: speed/breakdown + F0) · asr.py (scripted/▢faster-whisper + confidence) │
+   │ clauses.py (mid/end-clause pause location) · pronunciation.py (intelligibility, multi-dialect, prosody) │
+   └──────────────────────────────────────────────────────────────────────────────────────────────────────┘
+   ◄── SpeechAnalysis (JSON) ──
+[app] → to_fluency_metrics (EXISTING 0.1 interface) → learner.fluency
+      → confidence-gated phonological-KC updates → existing BKT/Elo + FSRS
+      → EXISTING CF gate (deferred, ONE item, prosody-first) → grounded wording (never beyond the transcript)
+      → low ASR confidence ⇒ degrade to encouragement + re-record (no asserted correction)
+      → re-record/compare closes the modified-output loop
+```
+
+- **License isolation**: the GPL pieces (Parselmouth, the de Jong method) live ONLY in `speech/` and run in a
+  separate process; the app reaches them via `subprocess` (`speech.cli`), so no copyleft is linked into the
+  app. Verified: `app.speech_adapter` does not import parselmouth. openSMILE is excluded. See LICENSES_SPEECH.md.
+- **Safety**: intelligibility-not-nativeness (dialect variants never penalized), no high-stakes ASR gating,
+  conservative confidence gating, and **user-facing phoneme scores OFF** behind a feature flag + a Stage-2
+  benchmark gate (no open Spanish phoneme benchmark exists).
+- **Privacy**: explicit consent required; **features-not-audio default** (raw WAV discarded, `AUDIO_DISCARDED`
+  logged); minors never stored/trained on.
+
 ## Determinism & testability
 
 Library functions never read the wall clock or RNG implicitly: `now: datetime` is always passed in; the
 synthetic-learner simulation uses an explicit seed. This makes the engine reproducible and the test suite
-(unit + simulation + generation validators + API E2E) stable.
+(unit + simulation + generation validators + API E2E + real-audio fixtures) stable.
 
 ## Tech-stack note (environment-driven)
 
