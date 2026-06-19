@@ -16,8 +16,12 @@ Notable integration decisions (from the workstream integrator notes):
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import functools
+import os
 import re
+import tempfile
 import threading
 import unicodedata
 from dataclasses import dataclass, field
@@ -75,10 +79,22 @@ from app.production import (
     update_running_fluency,
 )
 from app.production.feedback import FeedbackDecision
+# Speech layer: only the SUBPROCESS adapter is imported (no GPL / parselmouth in
+# the app process). engine primitives are reused for confidence-gated KC updates.
+from app.speech_adapter import analyze_recording, to_fluency_metrics
+from app.engine import rating_from_outcome as _fsrs_rating
+from app.engine import review as _fsrs_review
+from app.engine import update_bkt as _update_bkt
 
 # Curriculum + canonical item bank are shared, read-only references.
 CURRICULUM, _ITEMS = build_curriculum()
 _POLICY = SequencingPolicy()
+
+# Speech-layer policy constants.
+_SPEECH_CONF_FLOOR = 0.6   # confidence floor to update a phonological KC (gated)
+_PHONEME_ENABLED = False    # user-facing phoneme scores OFF (feature flag + benchmark gate, Stage 2)
+_PHONEME_GATE = {"phoneme_pcc_min": 0.6, "utterance_pcc_min": 0.7, "max_dialect_fp": 0.02}
+_HIST_CAP = 200
 
 # Per-can-do unit focus form (the single form the debrief prompts on) + message keywords.
 _CANDO_TARGET_FORM = {
@@ -123,6 +139,8 @@ class LearnerSession:
     last_attempt: Optional[Attempt] = None
     production_item: Optional[Item] = None
     production_decision: Optional[FeedbackDecision] = None
+    consent: Optional[dict] = None  # {consented, allow_training, is_minor}
+    speech_prior: Optional[dict] = None  # for the re-record compare loop
 
 
 class SessionStore:
@@ -541,3 +559,232 @@ def production_reproduce(learner_id: str, req: S.ReproduceRequest) -> S.Reproduc
 def dashboard(learner_id: str) -> S.DashboardResponse:
     sess = STORE.get(learner_id)
     return build_dashboard(sess.model, CURRICULUM)
+
+
+# --------------------------------------------------------------------------- #
+# Speech layer (SL-5): record -> analyze -> deferred grounded feedback -> re-record
+# --------------------------------------------------------------------------- #
+
+class ConsentRequired(Exception):
+    """Raised when voice analysis is attempted without recording consent (privacy)."""
+
+
+def _decode_wav(wav_base64: str) -> str:
+    try:
+        raw = base64.b64decode(wav_base64, validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError("invalid base64 audio")
+    if len(raw) < 44 or raw[:4] != b"RIFF":
+        raise ValueError("not a WAV file")
+    fd, path = tempfile.mkstemp(suffix=".wav", prefix="speech_")
+    with os.fdopen(fd, "wb") as f:
+        f.write(raw)
+    return path
+
+
+@_synchronized
+def speech_consent(learner_id: str, req) -> dict:
+    sess = STORE.get(learner_id)
+    sess.consent = {"consented": bool(req.consented), "allow_training": bool(req.allow_training),
+                    "is_minor": bool(req.is_minor)}
+    sess.log.append(Event(type=EventType.CONSENT_GIVEN, learner_id=learner_id, timestamp=_now(),
+                          payload={"consented": sess.consent["consented"], "is_minor": sess.consent["is_minor"]}))
+    return {"ok": True, "consented": sess.consent["consented"]}
+
+
+def _target_text_for(sess: "LearnerSession", req) -> Optional[str]:
+    if req.target_text:
+        return req.target_text
+    if req.item_id and req.item_id in sess.items and sess.items[req.item_id].expected:
+        return sess.items[req.item_id].expected[0]
+    return None
+
+
+def _update_phon_kc(sess: "LearnerSession", kc_id: str, correct: bool, now) -> Optional[Event]:
+    params = CURRICULUM.kcs[kc_id].default_bkt if kc_id in CURRICULUM.kcs else None
+    st = sess.model.ensure_bkt(kc_id, params)
+    pre_mastered = st.mastered
+    new_st, _tele = _update_bkt(st, correct)
+    sess.model.bkt[kc_id] = new_st
+    card = sess.model.ensure_card(kc_id)
+    sess.model.cards[kc_id] = _fsrs_review(card, _fsrs_rating(correct, None, None), now)
+    if (not pre_mastered) and new_st.mastered:
+        return Event(type=EventType.MASTERY_ADVANCE, learner_id=sess.learner_id, timestamp=now,
+                     payload={"kc_id": kc_id, "post_mastery": new_st.p_mastery, "via": "speech"})
+    return None
+
+
+def _speech_error(analysis) -> Tuple[Optional[dict], str]:
+    """The SINGLE highest-priority issue (prosody-first), grounded in the verified
+    transcript + acoustic evidence — never asserting beyond what was measured."""
+    snippet = (analysis.transcript or "").strip()
+    said = f" You said: «{snippet}»." if snippet else ""
+    if analysis.prosody.is_monotone:
+        msg = (f"Your intonation stayed quite flat (pitch range "
+               f"{analysis.prosody.f0_range_semitones:.1f} semitones). Let your pitch rise and fall more.{said}")
+        return ({"category": "pronunciation", "error_type": "prosody", "is_target_form": False,
+                 "target_form": None, "correction": None, "acceptable": False, "dialectal": False,
+                 "impairs_intelligibility": True, "rule_id": None, "description": "flat intonation"}, msg)
+    pron = analysis.pronunciation
+    if pron:
+        cands = [c for c in pron.contrast_outcomes
+                 if c.score < 0.6 and not c.dialect_variant_accepted and c.confidence >= _SPEECH_CONF_FLOOR]
+        cands.sort(key=lambda c: (c.functional_load != "high", c.score))
+        if cands:
+            c = cands[0]
+            kc = CURRICULUM.kcs.get(c.kc_id)
+            label = kc.label if kc else c.kc_id
+            msg = f"Focus on the contrast {label} — it changes meaning in Spanish.{said}"
+            return ({"category": "pronunciation", "error_type": "segmental", "is_target_form": True,
+                     "target_form": label, "correction": label, "acceptable": False, "dialectal": False,
+                     "impairs_intelligibility": c.functional_load == "high", "rule_id": None,
+                     "description": f"contrast {label}"}, msg)
+    return (None, "Clear and natural — your message came across well.")
+
+
+@_synchronized
+def speech_record(learner_id: str, req) -> S.SpeechFeedbackResponse:
+    sess = STORE.get(learner_id)
+    if not (sess.consent and sess.consent.get("consented")):
+        raise ConsentRequired("voice-recording consent required before analysis")
+    now = _now()
+    wav_path = _decode_wav(req.wav_base64)
+    target_text = _target_text_for(sess, req)
+    store_audio = bool(sess.consent.get("allow_training")) and not sess.consent.get("is_minor")
+    try:
+        analysis = analyze_recording(wav_path, target_text=target_text, dialect=req.dialect,
+                                     enable_phoneme=_PHONEME_ENABLED)
+    finally:
+        # privacy default: process then DISCARD raw audio (features-not-audio)
+        if not store_audio and os.path.exists(wav_path):
+            os.unlink(wav_path)
+            sess.log.append(Event(type=EventType.AUDIO_DISCARDED, learner_id=learner_id, timestamp=now,
+                                  payload={"reason": "features-not-audio default"}))
+    analysis.artifact.raw_discarded = not store_audio
+    if not store_audio:
+        analysis.artifact.path = None
+
+    sess.log.append(Event(type=EventType.RECORDING_CAPTURED, learner_id=learner_id, timestamp=now,
+                          payload={"duration_s": analysis.artifact.duration_s}))
+    events: List[str] = ["recording_captured"]
+
+    fm = to_fluency_metrics(analysis)
+    sess.model.fluency = update_running_fluency(sess.model.fluency, fm)
+    acc_now = sess.model.rolling_accuracy.mean() or 0.0
+    sess.model.articulation_rate_history.append(fm.articulation_rate)
+    sess.model.fluency_accuracy_pairs.append([fm.articulation_rate, acc_now])
+    if len(sess.model.articulation_rate_history) > _HIST_CAP:
+        sess.model.articulation_rate_history = sess.model.articulation_rate_history[-_HIST_CAP:]
+        sess.model.fluency_accuracy_pairs = sess.model.fluency_accuracy_pairs[-_HIST_CAP:]
+    sess.model.learning_minutes += max(0.2, analysis.artifact.duration_s / 60.0)
+    sess.log.append(Event(type=EventType.SPEECH_ANALYZED, learner_id=learner_id, timestamp=now, payload={
+        "articulation_rate": fm.articulation_rate, "mid_clause_pause_ratio": fm.mid_clause_pause_ratio,
+        "utterance_score": analysis.pronunciation.utterance_score if analysis.pronunciation else None,
+        "reliable": analysis.reliable}))
+    events.append("speech_analyzed")
+
+    kc_updates: List[str] = []
+    if analysis.reliable and analysis.pronunciation:
+        for co in analysis.pronunciation.contrast_outcomes:
+            if co.kc_id in CURRICULUM.kcs and co.confidence >= _SPEECH_CONF_FLOOR:
+                ev = _update_phon_kc(sess, co.kc_id, co.score >= 0.6, now)
+                kc_updates.append(co.kc_id)
+                if ev is not None:
+                    sess.log.append(ev); events.append("mastery_advance")
+
+    debrief_view = None
+    degraded = not analysis.reliable
+    if degraded:
+        sess.log.append(Event(type=EventType.FEEDBACK_DEGRADED, learner_id=learner_id, timestamp=now,
+                              payload={"asr_confidence": analysis.asr_confidence, "notes": analysis.notes}))
+        events.append("feedback_degraded")
+    else:
+        error, grounded = _speech_error(analysis)
+        if error is not None:
+            level = sess.model.placement.estimated_cefr if sess.model.placement else CEFRLevel.A1
+            decision = decide_feedback(error, phase="free", unit_target_form=error.get("target_form"),
+                                       is_slip=False, learner_level=level)
+            if decision.cf_type.value != "none":
+                debrief_view = S.FeedbackView(
+                    cf_type=decision.cf_type.value, timing=decision.timing.value, message=grounded,
+                    requires_reproduction=decision.requires_reproduction,
+                    reproduction_prompt=decision.reproduction_prompt, target_form=decision.target_form)
+                sess.log.append(Event(type=EventType.CF_DELIVERED, learner_id=learner_id, timestamp=now,
+                                      payload={"cf_type": decision.cf_type.value, "modality": "speech"}))
+
+    token = f"sp{len(sess.log.events)}"
+    sess.speech_prior = {"token": token, "target_text": target_text, "dialect": req.dialect,
+                         "articulation_rate": fm.articulation_rate,
+                         "mid_clause_pause_ratio": fm.mid_clause_pause_ratio}
+
+    return S.SpeechFeedbackResponse(
+        reliable=analysis.reliable, degraded=degraded, transcript=analysis.transcript,
+        fluency=_fluency_view(fm), prosody=_prosody_view(analysis.prosody),
+        pronunciation=_pron_view(analysis.pronunciation), debrief=debrief_view,
+        kc_updates=kc_updates, events=events, rerecord_token=token)
+
+
+@_synchronized
+def speech_rerecord(learner_id: str, req) -> S.SpeechRerecordResponse:
+    sess = STORE.get(learner_id)
+    prior = sess.speech_prior
+    if not prior or prior.get("token") != req.rerecord_token:
+        raise KeyError("no matching recording to re-record against")
+    if not (sess.consent and sess.consent.get("consented")):
+        raise ConsentRequired("voice-recording consent required")
+    now = _now()
+    wav_path = _decode_wav(req.wav_base64)
+    target_text = req.target_text or prior.get("target_text")
+    try:
+        analysis = analyze_recording(wav_path, target_text=target_text,
+                                     dialect=prior.get("dialect", "latam_general"), enable_phoneme=_PHONEME_ENABLED)
+    finally:
+        if os.path.exists(wav_path):
+            os.unlink(wav_path)
+    fm = to_fluency_metrics(analysis)
+    sess.model.fluency = update_running_fluency(sess.model.fluency, fm)
+    a_before, a_after = prior["articulation_rate"], fm.articulation_rate
+    m_before, m_after = prior["mid_clause_pause_ratio"], fm.mid_clause_pause_ratio
+    improved = (a_after >= a_before - 1e-6) or (m_after <= m_before + 1e-6)
+    sess.log.append(Event(type=EventType.RERECORD, learner_id=learner_id, timestamp=now, payload={
+        "articulation_rate_before": a_before, "articulation_rate_after": a_after, "improved": improved}))
+    return S.SpeechRerecordResponse(
+        closed=True, improved=improved,
+        message="Nice — that flowed better." if improved else "Keep practicing that one; try again when ready.",
+        articulation_rate_before=round(a_before, 3), articulation_rate_after=round(a_after, 3),
+        mid_clause_pause_before=round(m_before, 3), mid_clause_pause_after=round(m_after, 3))
+
+
+def phoneme_gate() -> S.PhonemeGateResponse:
+    return S.PhonemeGateResponse(
+        unlocked=False,
+        reasons=["No Spanish human-rater benchmark yet (speechocean762 is English-only).",
+                 "Requires phoneme PCC >= 0.6, utterance PCC >= 0.7, dialect false-positive rate near 0.",
+                 "Word/utterance-level intelligibility feedback is active; phoneme-level is Stage 2."],
+        thresholds=_PHONEME_GATE)
+
+
+def _fluency_view(fm) -> S.FluencyView:
+    return S.FluencyView(
+        articulation_rate=fm.articulation_rate, mean_length_of_run=fm.mean_length_of_run,
+        mid_clause_pause_ratio=fm.mid_clause_pause_ratio, silent_pause_ratio=fm.silent_pause_ratio,
+        filled_pause_ratio=fm.filled_pause_ratio, repair_rate=fm.repair_rate)
+
+
+def _prosody_view(p) -> S.ProsodyView:
+    return S.ProsodyView(
+        f0_mean_hz=p.f0_mean_hz, f0_range_semitones=p.f0_range_semitones, is_monotone=p.is_monotone,
+        contour_times_s=p.contour_times_s, contour_f0_hz=p.contour_f0_hz,
+        stress_mark_times_s=p.stress_mark_times_s)
+
+
+def _pron_view(pron) -> Optional[S.PronunciationView]:
+    if pron is None:
+        return None
+    return S.PronunciationView(
+        utterance_score=pron.utterance_score, prosody_score=pron.prosody_score, word_scores=pron.word_scores,
+        contrast_outcomes=[S.ContrastOutcomeView(
+            kc_id=c.kc_id, score=c.score, functional_load=c.functional_load,
+            dialect_variant_accepted=c.dialect_variant_accepted, confidence=c.confidence)
+            for c in pron.contrast_outcomes],
+        phoneme_available=bool(pron.phoneme_scores is not None))

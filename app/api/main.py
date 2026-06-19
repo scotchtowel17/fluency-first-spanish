@@ -33,6 +33,8 @@ def health() -> dict:
 def _guard(fn):
     try:
         return fn()
+    except sess.ConsentRequired as e:
+        raise HTTPException(status_code=403, detail=str(e))
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except ValueError as e:
@@ -93,3 +95,24 @@ def production_reproduce(learner_id: str, req: S.ReproduceRequest):
 @app.get("/api/dashboard/{learner_id}", response_model=S.DashboardResponse)
 def dashboard(learner_id: str):
     return _guard(lambda: sess.dashboard(learner_id))
+
+
+# ---- speech layer ----
+@app.post("/api/speech/{learner_id}/consent")
+def speech_consent(learner_id: str, req: S.SpeechConsentRequest):
+    return _guard(lambda: sess.speech_consent(learner_id, req))
+
+
+@app.post("/api/speech/{learner_id}/record", response_model=S.SpeechFeedbackResponse)
+def speech_record(learner_id: str, req: S.SpeechRecordRequest):
+    return _guard(lambda: sess.speech_record(learner_id, req))
+
+
+@app.post("/api/speech/{learner_id}/rerecord", response_model=S.SpeechRerecordResponse)
+def speech_rerecord(learner_id: str, req: S.SpeechRerecordRequest):
+    return _guard(lambda: sess.speech_rerecord(learner_id, req))
+
+
+@app.get("/api/speech/phoneme-gate", response_model=S.PhonemeGateResponse)
+def speech_phoneme_gate():
+    return sess.phoneme_gate()

@@ -1,0 +1,307 @@
+/* speech.css — styles for the speech layer (SL-1 client capture).
+ *
+ * Scoped to the recorder controls, pitch-overlay SVG, pace meter, and per-syllable stress
+ * marks. Consistent with the existing dark theme in styles.css:
+ *   --bg, --panel, --panel2, --ink, --muted, --accent, --accent2, --warn, --bad, --good,
+ *   --line, --radius.
+ * No new global selectors; everything lives under .speech-* / pitch-* / pace-* / stress-*
+ * to avoid colliding with app.js's markup.
+ */
+
+/* ---------------------------------------------------------------------------
+   Recorder controls
+   --------------------------------------------------------------------------- */
+
+.speech-recorder {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 18px;
+  margin: 16px 0;
+}
+
+.speech-controls {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+/* Primary record button — round, accent-filled, with an idle/recording state. */
+.record-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-width: 52px;
+  height: 52px;
+  padding: 0 20px;
+  border: none;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #07120e;
+  font-size: 0.95rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: filter 0.15s ease, background 0.15s ease, transform 0.05s ease;
+}
+.record-btn:hover {
+  filter: brightness(1.08);
+}
+.record-btn:active {
+  transform: scale(0.97);
+}
+.record-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Recording state: pulse a "live" dot. */
+.record-btn.recording {
+  background: var(--bad);
+  color: #fff;
+}
+.record-btn .rec-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: currentColor;
+  display: inline-block;
+}
+.record-btn.recording .rec-dot {
+  animation: rec-pulse 1s ease-in-out infinite;
+}
+@keyframes rec-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.35; transform: scale(0.7); }
+}
+
+/* Live recording timer next to the button. */
+.record-timer {
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  font-size: 1.05rem;
+  color: var(--ink);
+  min-width: 5ch;
+}
+
+/* Re-record button (mountRerecordButton). Inherits .secondary look from styles.css. */
+.rerecord-btn {
+  background: var(--panel2);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  padding: 8px 16px;
+  border-radius: 10px;
+  cursor: pointer;
+  font-size: 0.88rem;
+}
+.rerecord-btn:hover {
+  border-color: var(--accent);
+}
+
+/* High-fidelity toggle — surfaces the DSP-off caveat for prosody work. */
+.speech-hifi {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.82rem;
+  color: var(--muted);
+  margin-left: auto;
+}
+.speech-hifi input {
+  width: auto;
+}
+.speech-hint {
+  font-size: 0.8rem;
+  color: var(--muted);
+  margin-top: 10px;
+}
+
+/* Degraded / unreliable analysis notice (server sets reliable=false). */
+.speech-degraded {
+  background: rgba(224, 164, 88, 0.12);
+  border: 1px solid var(--warn);
+  color: var(--warn);
+  padding: 10px 12px;
+  border-radius: 8px;
+  font-size: 0.82rem;
+  margin: 10px 0;
+}
+
+/* ---------------------------------------------------------------------------
+   Pitch contour overlay (renderPitchContour)
+   --------------------------------------------------------------------------- */
+
+.pitch-panel {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 14px;
+  margin: 12px 0;
+}
+.pitch-panel h3 {
+  margin: 0 0 8px;
+  font-size: 0.95rem;
+}
+
+.pitch-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  background: var(--panel2);
+  border-radius: 8px;
+}
+
+.pitch-frame {
+  fill: none;
+  stroke: var(--line);
+  stroke-width: 1;
+}
+
+/* Learner F0 line — accent, prominent. */
+.pitch-learner {
+  stroke: var(--accent);
+  stroke-width: 2.5;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+/* Native-model reference line — secondary accent, dashed, recessed. */
+.pitch-native {
+  stroke: var(--accent2);
+  stroke-width: 2;
+  stroke-dasharray: 5 4;
+  opacity: 0.85;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.pitch-axis {
+  fill: var(--muted);
+  font-size: 9px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+.pitch-empty {
+  fill: var(--muted);
+  font-size: 12px;
+  font-style: italic;
+}
+
+/* Legend for learner vs native lines. */
+.pitch-legend {
+  display: flex;
+  gap: 16px;
+  margin-top: 8px;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+.pitch-legend .swatch {
+  display: inline-block;
+  width: 18px;
+  height: 0;
+  border-top-width: 3px;
+  border-top-style: solid;
+  vertical-align: middle;
+  margin-right: 6px;
+}
+.pitch-legend .swatch.learner { border-top-color: var(--accent); }
+.pitch-legend .swatch.native {
+  border-top-color: var(--accent2);
+  border-top-style: dashed;
+}
+
+/* ---------------------------------------------------------------------------
+   Per-syllable stress marks (renderStressMarks)
+   --------------------------------------------------------------------------- */
+
+.stress-strip {
+  margin: 10px 0;
+}
+.stress-track {
+  position: relative;
+  height: 26px;
+  background: var(--panel2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.stress-mark {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  width: 3px;
+  margin-left: -1.5px;
+  border-radius: 2px;
+  background: var(--accent2);
+}
+.stress-empty {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+/* ---------------------------------------------------------------------------
+   Pace meter (renderPaceMeter)
+   --------------------------------------------------------------------------- */
+
+.pace-meter {
+  margin: 12px 0;
+}
+.pace-track {
+  position: relative;
+  height: 14px;
+  background: var(--panel2);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  overflow: hidden;
+}
+/* Comfortable target band. */
+.pace-band {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: rgba(76, 194, 160, 0.22);
+  border-left: 1px solid var(--good);
+  border-right: 1px solid var(--good);
+}
+/* Learner articulation-rate marker. */
+.pace-marker {
+  position: absolute;
+  top: -3px;
+  width: 4px;
+  height: 20px;
+  margin-left: -2px;
+  border-radius: 2px;
+  background: var(--ink);
+  box-shadow: 0 0 0 1px var(--bg);
+}
+.pace-label {
+  margin-top: 6px;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+.pace-label.good { color: var(--good); }
+.pace-label.warn { color: var(--warn); }
+.pace-label.bad { color: var(--bad); }
+
+/* ---------------------------------------------------------------------------
+   Results layout helper — group the three visualizations.
+   --------------------------------------------------------------------------- */
+
+.speech-results {
+  display: grid;
+  gap: 12px;
+  margin-top: 14px;
+}
+.speech-results .speech-metric-label {
+  font-size: 0.82rem;
+  color: var(--muted);
+  margin-bottom: 2px;
+}
+
+@media (max-width: 560px) {
+  .speech-controls { gap: 8px; }
+  .speech-hifi { margin-left: 0; width: 100%; }
+}

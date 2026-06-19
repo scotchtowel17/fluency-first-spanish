@@ -99,6 +99,17 @@ _PHONOLOGY: List[Tuple[str, str, List[List[str]], str]] = [
      "b and v are pronounced identically in Spanish; do not contrast them."),
     ("pure_vowels", "five pure vowels", [["misa", "mesa"], ["peso", "piso"]],
      "Spanish vowels are short and stable; avoid English diphthongization."),
+    # Contrasts surfaced by the speech-layer pronunciation scorer (SL-4). Dialectal
+    # ones (seseo/distinción, yeísmo, /s/-aspiration) are LOW functional load and
+    # accepted across varieties (intelligibility, 4.2); /p/-/b/ is high load.
+    ("p_b", "/p/ vs /b/", [["pata", "bata"], ["pino", "vino"]],
+     "Voiceless unaspirated /p/ vs voiced /b/; meaning-changing (high functional load)."),
+    ("seseo_distincion", "seseo vs distinción (c/z → /s/ or /θ/)", [["casa", "caza"], ["cocer", "coser"]],
+     "Latin American seseo merges to /s/; Peninsular distinción uses /θ/. Both accepted."),
+    ("yeismo", "yeísmo (ll/y → /ʝ/)", [["pollo", "poyo"], ["halla", "haya"]],
+     "Most varieties merge ll/y to /ʝ/. Accepted variation, not an error."),
+    ("s_aspiration", "syllable-final /s/ aspiration", [["esto", "ehto"], ["mismo", "mihmo"]],
+     "Caribbean/southern varieties aspirate or drop syllable-final /s/. Accepted variation."),
 ]
 
 
