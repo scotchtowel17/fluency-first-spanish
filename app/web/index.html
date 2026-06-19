@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Fluency-First Spanish</title>
   <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/speech.css" />
 </head>
 <body>
   <header>
@@ -12,6 +13,7 @@
     <nav id="nav" class="hidden">
       <button data-screen="session" class="navbtn">Practice</button>
       <button data-screen="production" class="navbtn">Speak</button>
+      <button data-screen="speech" class="navbtn">🎤 Pronounce</button>
       <button data-screen="dashboard" class="navbtn">Progress</button>
     </nav>
   </header>
@@ -103,6 +105,32 @@
       <div id="production-debrief" class="feedback hidden"></div>
     </section>
 
+    <!-- SPEECH / PRONUNCIATION (speech layer; methodology 3.3, 4.2, 4.5) -->
+    <section id="screen-speech" class="screen hidden">
+      <h2>Pronounce & get feedback <span class="hint">(real audio → measured)</span></h2>
+      <p class="hint">Record yourself reading the prompt. You get deterministic fluency metrics + one
+        prosody-first, deferred piece of feedback grounded in what you actually said. Phoneme-level
+        scores are off until calibrated against human raters (intelligibility, not nativeness — 4.2).</p>
+
+      <div id="speech-consent" class="card">
+        <p><b>Voice recording consent.</b> Your audio is analyzed and then <b>discarded</b> — we keep only
+          the derived features (no raw audio stored). You can withdraw anytime.</p>
+        <label class="chk"><input type="checkbox" id="consent-box" /> I consent to voice recording &amp; analysis</label>
+        <label class="chk"><input type="checkbox" id="hifi-box" /> High-fidelity mode (disables noise suppression — quiet room)</label>
+        <button id="consent-btn" class="primary">Give consent &amp; continue</button>
+      </div>
+
+      <div id="speech-stage" class="card hidden">
+        <div class="prompt">Read aloud: <b id="speech-target">«Hola, me llamo Ana y vivo aquí.»</b></div>
+        <div class="rec-controls">
+          <button id="rec-btn" class="primary">● Record</button>
+          <span id="rec-status" class="hint"></span>
+        </div>
+      </div>
+
+      <div id="speech-feedback" class="feedback hidden"></div>
+    </section>
+
     <!-- DASHBOARD / OPEN LEARNER MODEL (6.7; adaptive-layer D) -->
     <section id="screen-dashboard" class="screen hidden">
       <h2>Your progress <span class="hint">(Open Learner Model — measured competence)</span></h2>
@@ -115,6 +143,13 @@
     <span class="muted">Methodology spec rev.3 + adaptive-layer best-practices. No vanity metrics.</span>
   </footer>
 
+  <!-- expose the recorder ES module to the classic app.js as window.Speech -->
+  <script type="module">
+    import Recorder, { renderPitchContour, renderStressMarks, renderPaceMeter, blobToBase64, mountRerecordButton }
+      from "/static/recorder.js";
+    window.Speech = { Recorder, renderPitchContour, renderStressMarks, renderPaceMeter, blobToBase64, mountRerecordButton };
+    window.dispatchEvent(new Event("speech-ready"));
+  </script>
   <script src="/static/app.js"></script>
 </body>
 </html>

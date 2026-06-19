@@ -298,6 +298,106 @@ async function loadDashboard() {
     </div>`;
 }
 
+// ---------------- Speech / Pronunciation ----------------
+const speechState = { recorder: null, recording: false, lastToken: null };
+
+function loadSpeech() {
+  $("#speech-feedback").classList.add("hidden");
+  $("#speech-stage").classList.add("hidden");
+  $("#speech-consent").classList.remove("hidden");
+  if (!window.Speech) {
+    $("#rec-status").textContent = "Recorder module not loaded (needs a browser with mic support).";
+  }
+  $("#consent-btn").onclick = async () => {
+    await api("POST", `/api/speech/${state.learnerId}/consent`, { consented: true });
+    $("#speech-consent").classList.add("hidden");
+    $("#speech-stage").classList.remove("hidden");
+    setupRecordButton();
+  };
+}
+
+function setupRecordButton() {
+  const btn = $("#rec-btn");
+  btn.onclick = async () => {
+    if (!window.Speech) { $("#rec-status").textContent = "No recorder available in this environment."; return; }
+    if (!speechState.recording) {
+      try {
+        speechState.recorder = new window.Speech.Recorder({ highFidelity: $("#hifi-box").checked });
+        await speechState.recorder.start();
+        speechState.recording = true;
+        btn.textContent = "■ Stop";
+        btn.classList.add("recording");
+        $("#rec-status").textContent = "Recording… read the prompt aloud.";
+      } catch (e) {
+        $("#rec-status").textContent = "Mic permission denied or unavailable: " + e.message;
+      }
+    } else {
+      const wav = await speechState.recorder.stop();
+      speechState.recording = false;
+      btn.textContent = "● Record";
+      btn.classList.remove("recording");
+      $("#rec-status").textContent = "Analyzing…";
+      const b64 = await window.Speech.blobToBase64(wav);
+      const target = $("#speech-target").textContent.replace(/[«»]/g, "").trim();
+      if (speechState.rerecordMode && speechState.lastToken) {
+        const rr = await api("POST", `/api/speech/${state.learnerId}/rerecord`, {
+          wav_base64: b64, rerecord_token: speechState.lastToken, target_text: target, dialect: "latam_general",
+        });
+        speechState.rerecordMode = false;
+        $("#speech-feedback").innerHTML +=
+          `<p class="${rr.improved ? "correct-mark" : "notice"}">${escapeHtml(rr.message)} ` +
+          `(${rr.articulation_rate_before.toFixed(2)} → ${rr.articulation_rate_after.toFixed(2)} syll/s)</p>`;
+      } else {
+        const out = await api("POST", `/api/speech/${state.learnerId}/record`, {
+          wav_base64: b64, target_text: target, dialect: "latam_general",
+        });
+        renderSpeechFeedback(out);
+      }
+      $("#rec-status").textContent = "";
+    }
+  };
+}
+
+function renderSpeechFeedback(out) {
+  const fb = $("#speech-feedback");
+  fb.classList.remove("hidden");
+  fb.className = "feedback " + (out.degraded ? "none" : (out.debrief ? out.debrief.cf_type : "good"));
+  const f = out.fluency, p = out.prosody;
+  let html = out.degraded
+    ? `<p class="notice">⚠ Couldn't analyze that clearly — try again in a quieter spot (no correction guessed).</p>`
+    : `<p><b>You said:</b> «${escapeHtml(out.transcript)}»</p>`;
+  html += `<div class="meta-row">
+    <span class="pill">artic. rate ${f.articulation_rate.toFixed(2)} syll/s</span>
+    <span class="pill">mid-clause pauses ${pct(f.mid_clause_pause_ratio)}</span>
+    <span class="pill">pitch range ${p.f0_range_semitones.toFixed(1)} st${p.is_monotone ? " · monotone" : ""}</span></div>`;
+  html += `<div id="pace-meter"></div><svg id="pitch-svg" viewBox="0 0 600 140" width="100%" height="140"></svg>`;
+  if (out.pronunciation && out.pronunciation.contrast_outcomes.length) {
+    html += `<p class="hint">Contrasts checked: ` + out.pronunciation.contrast_outcomes.map((c) =>
+      `${escapeHtml(c.kc_id)} ${pct(c.score)}${c.dialect_variant_accepted ? " (variant ✓)" : ""}`).join(", ") + `</p>`;
+  }
+  if (out.debrief && out.debrief.cf_type !== "none") {
+    html += `<p><b>One focused tip (${out.debrief.cf_type}, after-task):</b> ${escapeHtml(out.debrief.message)}</p>`;
+    html += `<div id="rerecord-mount"></div>`;
+  } else if (!out.degraded) {
+    html += `<p class="correct-mark">Clear and natural — nice.</p>`;
+  }
+  fb.innerHTML = html;
+  // visuals (from the recorder module)
+  try {
+    window.Speech.renderPaceMeter($("#pace-meter"), f.articulation_rate, [3.5, 5.5]);
+    window.Speech.renderPitchContour($("#pitch-svg"), p.contour_times_s, p.contour_f0_hz);
+    window.Speech.renderStressMarks($("#pitch-svg"), p.stress_mark_times_s, (p.contour_times_s.slice(-1)[0] || 1));
+  } catch (e) { /* visuals optional */ }
+  if (out.debrief && out.rerecord_token) {
+    speechState.lastToken = out.rerecord_token;
+    window.Speech.mountRerecordButton($("#rerecord-mount"), () => {
+      // close the modified-output loop: next Record→Stop posts to /rerecord and compares.
+      speechState.rerecordMode = true;
+      $("#rec-status").textContent = "Re-record: press ● Record and say it again with the fix.";
+    });
+  }
+}
+
 // ---------------- nav + helpers ----------------
 document.querySelectorAll(".navbtn").forEach((b) =>
   b.addEventListener("click", () => {
@@ -305,6 +405,7 @@ document.querySelectorAll(".navbtn").forEach((b) =>
     showScreen(scr);
     if (scr === "session") loadSessionNext();
     if (scr === "production") loadProductionSetup();
+    if (scr === "speech") loadSpeech();
     if (scr === "dashboard") loadDashboard();
   })
 );
