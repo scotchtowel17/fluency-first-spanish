@@ -387,16 +387,20 @@ def build_items(kcs: Dict[str, KnowledgeComponent]) -> Dict[str, Item]:
     # C-test placement items (0.3): second half of every 2nd word deleted (modeled here
     # as a gapped passage the learner restores). Receptive-family measure.
     c_test_passages = [
-        ("Me llamo Ana y vi__ en Madrid. Tra__ en una escuela.", CEFRLevel.A2, ["lex.vivir", "lex.trabajar"]),
-        ("Ayer fui al mer__ y com__ pan y fru__.", CEFRLevel.A2, ["con.preterite", "lex.comprar"]),
-        ("Cu__ era pequeño, me gus__ jugar en el parque.", CEFRLevel.B1, ["con.imperfect"]),
+        ("Me llamo Ana y vi__ en Madrid. Tra__ en una escuela.", CEFRLevel.A2,
+         ["lex.vivir", "lex.trabajar"], ["vivo", "trabajo"]),
+        ("Ayer fui al mer__ y com__ pan y fru__.", CEFRLevel.A2,
+         ["con.preterite", "lex.comprar"], ["mercado", "compré", "fruta"]),
+        ("Cu__ era pequeño, me gus__ jugar en el parque.", CEFRLevel.B1,
+         ["con.imperfect"], ["cuando", "gustaba"]),
     ]
-    for j, (passage, cefr, kc_ids) in enumerate(c_test_passages):
+    for j, (passage, cefr, kc_ids, restored) in enumerate(c_test_passages):
         present = [k for k in kc_ids if k in kcs] or ["lex.casa"]
         add(Item(
             id=iid(f"ctest_{j:02d}"), item_type=ItemType.C_TEST,
             kc_ids=present, skill=Skill.READING, direction=Direction.RECEPTIVE,
-            prompt=f"Restore the missing word-halves: {passage}", cefr_level=cefr,
+            prompt=f"Restore the missing word-halves: {passage}", expected=restored,
+            cefr_level=cefr,
         ))
 
     # Reading-while-listening / graded comprehensible-input items (Sec 9.3; 3.2; 7.6),

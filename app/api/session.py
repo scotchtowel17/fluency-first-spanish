@@ -1,0 +1,465 @@
+"""Session orchestrator — the integration spine (Workstream E).
+
+Holds per-learner state in memory and wires the deterministic engine (sequencing
++ write path), the content guards, the production/feedback loop, and the eval
+detectors behind the REST API. It contains NO pedagogy of its own: it delegates
+sequencing to the policy, mastery to BKT, scheduling to FSRS, feedback to the CF
+engine, and progress to the dashboard builder.
+
+Notable integration decisions (from the workstream integrator notes):
+- Items are DEEP-COPIED per learner so the engine's in-place Elo-difficulty update
+  cannot drift the shared global item bank across learners.
+- The orchestrator logs ATTEMPT and MEASUREMENT events (with numeric payloads) so
+  the eval/Goodhart harness can replay and compute delayed gain.
+- The unit's single focused form (Item.target_form) is set here for production
+  tasks (build_task leaves it None by design).
+"""
+from __future__ import annotations
+
+import re
+import unicodedata
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Dict, List, Optional, Tuple
+
+from app.api import schemas as S
+from app.contracts import (
+    Attempt,
+    CEFRLevel,
+    Cue,
+    Direction,
+    Event,
+    EventLog,
+    EventType,
+    Item,
+    ItemType,
+    KCType,
+    LearnerModelState,
+    NeedsProfile,
+)
+from app.data import build_curriculum
+from app.engine import SequencingPolicy, update_after_attempt
+from app.onboarding.dashboard import build_dashboard
+from app.onboarding.needs import build_needs_profile
+from app.onboarding.placement import (
+    cefr_to_difficulty,
+    finalize_placement,
+    placement_battery,
+    score_placement_item,
+)
+from app.production import (
+    UtteranceAnnotation,
+    build_task,
+    close_loop,
+    decide_feedback,
+    extract_fluency,
+    score_production,
+    update_running_fluency,
+)
+from app.production.feedback import FeedbackDecision
+
+# Curriculum + canonical item bank are shared, read-only references.
+CURRICULUM, _ITEMS = build_curriculum()
+_POLICY = SequencingPolicy()
+
+# Per-can-do unit focus form (the single form the debrief prompts on) + message keywords.
+_CANDO_TARGET_FORM = {
+    "func.order_food": "quería",
+    "func.greet_introduce": "soy",
+    "func.describe_weekend": "fui",
+    "func.ask_directions": "está",
+    "func.make_request": "podría",
+}
+_CANDO_KEYWORDS = {
+    "func.order_food": ["quiero", "queria", "por", "favor", "cafe", "comida"],
+    "func.greet_introduce": ["hola", "soy", "me", "llamo"],
+    "func.describe_weekend": ["fui", "fin", "semana", "fue"],
+    "func.ask_directions": ["donde", "esta", "calle", "como"],
+    "func.make_request": ["podria", "favor", "puede"],
+}
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _norm(s: str) -> str:
+    s = unicodedata.normalize("NFKD", (s or "").lower())
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9 ]", " ", s).strip()
+
+
+# --------------------------------------------------------------------------- #
+# Session state
+# --------------------------------------------------------------------------- #
+
+@dataclass
+class LearnerSession:
+    learner_id: str
+    model: LearnerModelState
+    items: Dict[str, Item]  # per-learner deep copy
+    log: EventLog = field(default_factory=EventLog)
+    placement_order: List[str] = field(default_factory=list)
+    placement_idx: int = 0
+    placement_records: List[dict] = field(default_factory=list)
+    last_attempt: Optional[Attempt] = None
+    production_item: Optional[Item] = None
+    production_decision: Optional[FeedbackDecision] = None
+
+
+class SessionStore:
+    def __init__(self) -> None:
+        self._sessions: Dict[str, LearnerSession] = {}
+        self._counter = 0
+
+    def get(self, learner_id: str) -> LearnerSession:
+        if learner_id not in self._sessions:
+            raise KeyError(f"unknown learner {learner_id}")
+        return self._sessions[learner_id]
+
+    def create(self, req: S.OnboardingRequest) -> str:
+        self._counter += 1
+        learner_id = f"L{self._counter:04d}"
+        now = _now()
+        needs: NeedsProfile = build_needs_profile(
+            req.dialect, req.formality, req.domains, req.ideal_l2_self,
+            req.production_onset, CURRICULUM,
+        )
+        model = LearnerModelState(learner_id=learner_id, created_at=now, updated_at=now, needs=needs)
+        # deep copy items per learner; seed cold-start difficulty from CEFR (measurement-model prior)
+        items = {iid: it.model_copy(deep=True) for iid, it in _ITEMS.items()}
+        for it in items.values():
+            it.elo_difficulty = cefr_to_difficulty(it.cefr_level)
+        sess = LearnerSession(
+            learner_id=learner_id, model=model, items=items,
+            placement_order=[it.id for it in placement_battery(items)],
+        )
+        self._sessions[learner_id] = sess
+        sess.log.append(Event(type=EventType.NEEDS_ANALYSIS_DONE, learner_id=learner_id,
+                              timestamp=now, payload={"domains": [d.value for d in needs.domains]}))
+        return learner_id
+
+
+STORE = SessionStore()
+
+
+# --------------------------------------------------------------------------- #
+# Grading (practice items)
+# --------------------------------------------------------------------------- #
+
+def _grade(item: Item, response: str) -> Tuple[bool, float]:
+    """Deterministic grading for practice items (slice-grade, no NLU)."""
+    r = _norm(response)
+    if item.item_type == ItemType.MINIMAL_PAIR:
+        # discrimination check: the first option is the 'played' word (3.3)
+        target = _norm(item.expected[0]) if item.expected else ""
+        return (r == target and r != "", 1.0 if (r == target and r != "") else 0.0)
+    if not item.expected:
+        # comprehension / open input: lenient gist credit for a non-empty answer (slice simplification)
+        ok = bool(r)
+        return (ok, 0.7 if ok else 0.0)
+    # productive recall / cloze / transformation / dictation
+    best = 0.0
+    for exp in item.expected:
+        e_tokens = _norm(exp).split()
+        if not e_tokens:
+            continue
+        if _norm(exp) == r:
+            best = 1.0
+            break
+        hits = sum(1 for t in e_tokens if t in r.split())
+        best = max(best, hits / len(e_tokens))
+    return (best >= 0.6, round(best, 3))
+
+
+def _to_item_view(item: Item) -> S.ItemView:
+    cue = None
+    if item.cue is not None:
+        cue = S.CueView(cue_type=item.cue.cue_type.value, content=item.cue.content, is_l1=item.cue.is_l1)
+    options = list(item.expected) if item.item_type == ItemType.MINIMAL_PAIR else None
+    return S.ItemView(
+        id=item.id, item_type=item.item_type.value, skill=item.skill.value,
+        direction=item.direction.value, prompt=item.prompt, cue=cue,
+        frequency_band=item.frequency_band, cefr_level=item.cefr_level.value,
+        planning_time_s=item.planning_time_s, time_limit_s=item.time_limit_s,
+        target_form=item.target_form, options=options,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Placement (0.3)
+# --------------------------------------------------------------------------- #
+
+def placement_next(learner_id: str) -> S.PlacementNextResponse:
+    sess = STORE.get(learner_id)
+    total = len(sess.placement_order)
+    if sess.placement_idx >= total:
+        result = finalize_placement(sess.placement_records)
+        sess.model.placement = result
+        sess.model.elo.ability = result.initial_ability  # seed cold-start ability
+        now = _now()
+        sess.model.placement.measured_at = now
+        sess.log.append(Event(type=EventType.PLACEMENT_DONE, learner_id=learner_id, timestamp=now,
+                              payload={"estimated_cefr": result.estimated_cefr.value}))
+        # pre-measurement for the Goodhart harness (delayed-gain baseline)
+        sess.log.append(Event(type=EventType.MEASUREMENT, learner_id=learner_id, timestamp=now,
+                              payload={"ei": result.ei_score, "c_test": result.c_test_score, "fluency": 0.0}))
+        return S.PlacementNextResponse(
+            done=True, index=total, total=total,
+            result=S.PlacementResultView(
+                ei_score=result.ei_score, c_test_score=result.c_test_score,
+                estimated_cefr=result.estimated_cefr.value, initial_ability=result.initial_ability,
+            ),
+        )
+    item = sess.items[sess.placement_order[sess.placement_idx]]
+    return S.PlacementNextResponse(done=False, index=sess.placement_idx, total=total, item=_to_item_view(item))
+
+
+def placement_respond(learner_id: str, item_id: str, response: str) -> dict:
+    sess = STORE.get(learner_id)
+    item = sess.items[item_id]
+    score, correct = score_placement_item(item, response)
+    sess.placement_records.append({
+        "item_type": item.item_type.value,
+        "cefr": item.cefr_level.value,
+        "difficulty": cefr_to_difficulty(item.cefr_level),
+        "score": score,
+        "correct": correct,
+    })
+    sess.placement_idx += 1
+    return {"accepted": True, "score": score}
+
+
+# --------------------------------------------------------------------------- #
+# Session / practice
+# --------------------------------------------------------------------------- #
+
+def session_next(learner_id: str) -> S.SessionNextResponse:
+    sess = STORE.get(learner_id)
+    now = _now()
+    decision = _POLICY.select_next(sess.model, CURRICULUM, sess.items, now, last_attempt=sess.last_attempt)
+    if decision is None:
+        return S.SessionNextResponse(done=True)
+    item = sess.items[decision.item_id]
+    sess.log.append(Event(type=EventType.ITEM_SERVED, learner_id=learner_id, timestamp=now,
+                          payload={"item_id": item.id, "kind": decision.kind, "kc_id": decision.kc_id}))
+    return S.SessionNextResponse(
+        done=False, item=_to_item_view(item), kind=decision.kind, reason=decision.reason,
+        predicted_success=decision.predicted_success, kc_id=decision.kc_id,
+    )
+
+
+def _build_error(item: Item) -> dict:
+    is_construction = any(kc in CURRICULUM.kcs and CURRICULUM.kcs[kc].kc_type in
+                          (KCType.CONSTRUCTION, KCType.VERB_FORM) for kc in item.kc_ids)
+    correction = item.expected[0] if item.expected else None
+    return {
+        "category": "grammar" if is_construction else "lexical",
+        "error_type": "grammar" if is_construction else "lexical",
+        "target_form": item.target_form or (correction if is_construction else None),
+        "is_target_form": bool(item.target_form),
+        "correction": correction,
+        "acceptable": False,
+        "dialectal": False,
+        "impairs_intelligibility": False,
+        "rule_id": None,
+        "description": f"Expected «{correction}»." if correction else "Review the form.",
+    }
+
+
+def session_attempt(learner_id: str, req: S.AttemptRequest) -> S.AttemptResponse:
+    sess = STORE.get(learner_id)
+    item = sess.items[req.item_id]
+    now = _now()
+    primary = item.kc_ids[0]
+    prior = sess.model.bkt.get(primary)
+    is_first = prior is None or prior.opportunities == 0
+    pre_mastery = prior.p_mastery if prior else (
+        CURRICULUM.kcs[primary].default_bkt.p_init if primary in CURRICULUM.kcs else 0.15)
+
+    correct, score = _grade(item, req.response)
+    attempt = Attempt(
+        item_id=item.id, kc_ids=list(item.kc_ids), learner_id=learner_id,
+        item_type=item.item_type, skill=item.skill, response=req.response,
+        correct=correct, score=score, latency_ms=req.latency_ms,
+        planning_time_used_s=req.planning_time_used_s, is_first_exposure=is_first,
+        timestamp=now, pre_mastery=pre_mastery,
+    )
+    events = update_after_attempt(sess.model, item, attempt, now, CURRICULUM)
+    for ev in events:
+        sess.log.append(ev)
+    # ATTEMPT event for the eval harness (numeric payload)
+    sess.log.append(Event(type=EventType.ATTEMPT, learner_id=learner_id, timestamp=now, payload={
+        "item_id": item.id, "kc_id": primary, "score": score, "correct": correct,
+        "latency_ms": req.latency_ms, "item_type": item.item_type.value,
+    }))
+    sess.last_attempt = attempt
+    # accrue time toward the FSI roadmap + input hours
+    sess.model.learning_minutes += 0.5
+    if item.skill.value in ("listening", "reading") and item.item_type in (
+        ItemType.RECEPTIVE_RECALL, ItemType.COMPREHENSION_CHECK, ItemType.DICTATION):
+        sess.model.input_minutes += 1.0
+
+    post = sess.model.bkt[primary]
+    feedback_view: Optional[S.FeedbackView] = None
+    if not correct and item.item_type not in (ItemType.COMPREHENSION_CHECK,):
+        level = sess.model.placement.estimated_cefr if sess.model.placement else CEFRLevel.A1
+        decision = decide_feedback(
+            _build_error(item), phase="controlled", unit_target_form=item.target_form,
+            is_slip=attempt.was_slip, learner_level=level,
+        )
+        sess.log.append(Event(type=EventType.CF_DELIVERED, learner_id=learner_id, timestamp=now,
+                              payload={"cf_type": decision.cf_type.value, "timing": decision.timing.value}))
+        if decision.cf_type.value != "none":
+            feedback_view = S.FeedbackView(
+                cf_type=decision.cf_type.value, timing=decision.timing.value, message=decision.message,
+                requires_reproduction=decision.requires_reproduction,
+                reproduction_prompt=decision.reproduction_prompt, target_form=decision.target_form,
+            )
+    hint = None
+    if item.expected and item.item_type != ItemType.MINIMAL_PAIR:
+        hint = ("Correct." if correct else "Expected: ") + ("" if correct else item.expected[0])
+
+    return S.AttemptResponse(
+        correct=correct, score=score, kc_id=primary,
+        pre_mastery=round(pre_mastery, 3), post_mastery=round(post.p_mastery, 3),
+        mastered=post.mastered, was_slip=attempt.was_slip, expected_hint=hint,
+        feedback=feedback_view, events=[e.type.value for e in events],
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Production / speaking
+# --------------------------------------------------------------------------- #
+
+def production_tasks(learner_id: str) -> S.TasksResponse:
+    sess = STORE.get(learner_id)
+    target = sess.model.needs.target_can_dos or [
+        kc.id for kc in CURRICULUM.kcs.values() if kc.kc_type == KCType.CAN_DO_FUNCTION]
+    tasks = []
+    for kc_id in target:
+        kc = CURRICULUM.kcs.get(kc_id)
+        if kc:
+            tasks.append(S.TaskOption(kc_id=kc_id, label=kc.label))
+    return S.TasksResponse(tasks=tasks)
+
+
+def production_start(learner_id: str, req: S.ProductionStartRequest) -> S.ProductionStartResponse:
+    sess = STORE.get(learner_id)
+    kc = CURRICULUM.kcs[req.can_do_kc]
+    item = build_task(kc, req.caf_target)
+    item.target_form = _CANDO_TARGET_FORM.get(req.can_do_kc)  # unit owns the focused form
+    sess.production_item = item
+    sess.log.append(Event(type=EventType.SESSION_START, learner_id=learner_id, timestamp=_now(),
+                          payload={"production_task": req.can_do_kc, "caf": req.caf_target}))
+    return S.ProductionStartResponse(item=S.ProductionTaskView(
+        id=item.id, prompt=item.prompt, planning_time_s=item.planning_time_s,
+        time_limit_s=item.time_limit_s, target_form=item.target_form,
+    ))
+
+
+def _annotation_from_text(transcript: str) -> UtteranceAnnotation:
+    """Synthesize a fluency annotation from typed text standing in for audio.
+
+    Deterministic heuristic for the slice: syllables ~= vowel-groups; pauses from
+    punctuation; filled pauses from native fillers (este/pues/eh/o sea); repairs
+    from '...'. Real audio would replace this with ASR + forced alignment."""
+    words = re.findall(r"[a-záéíóúñü]+", transcript.lower())
+    syllables = sum(max(1, len(re.findall(r"[aeiouáéíóú]+", w))) for w in words)
+    fillers = sum(transcript.lower().count(f) for f in ("este ", "pues ", "eh ", "o sea"))
+    silent = transcript.count(",") + transcript.count(";")
+    mid_clause = transcript.count(",")
+    end_clause = transcript.count(".") + transcript.count("?") + transcript.count("!")
+    repairs = transcript.count("...") + transcript.count("—")
+    # rough timing model: ~3.5 syll/s phonation, each pause ~0.6s
+    phonation = max(0.5, syllables / 3.5)
+    total = phonation + 0.6 * (silent + fillers)
+    # split syllables into runs at each pause
+    n_pauses = max(1, silent + fillers + end_clause)
+    run = max(1, syllables // (n_pauses + 1))
+    runs = [run] * (n_pauses + 1)
+    return UtteranceAnnotation(
+        syllable_count=syllables, phonation_time_s=phonation, total_time_s=total, runs=runs,
+        silent_pauses=silent, filled_pauses=fillers, mid_clause_pauses=mid_clause,
+        end_clause_pauses=end_clause, repairs=repairs,
+    )
+
+
+def production_submit(learner_id: str, req: S.ProductionSubmitRequest) -> S.ProductionSubmitResponse:
+    sess = STORE.get(learner_id)
+    item = sess.production_item
+    if item is None or item.id != req.item_id:
+        raise KeyError("no active production task")
+    now = _now()
+    can_do_kc = next((k for k in item.kc_ids if k.startswith("func.")), item.kc_ids[0])
+    keywords = _CANDO_KEYWORDS.get(can_do_kc)
+    scored = score_production(req.transcript, target_form=item.target_form, expected_keywords=keywords)
+
+    ann = _annotation_from_text(req.transcript)
+    metrics = extract_fluency(ann)
+    sess.model.fluency = update_running_fluency(sess.model.fluency, metrics)
+    sess.model.articulation_rate_history.append(metrics.articulation_rate)
+    sess.model.learning_minutes += (item.time_limit_s or 30) / 60.0 + item.planning_time_s / 60.0
+    sess.log.append(Event(type=EventType.FLUENCY_SAMPLE, learner_id=learner_id, timestamp=now, payload={
+        "articulation_rate": metrics.articulation_rate, "mean_length_of_run": metrics.mean_length_of_run,
+        "mid_clause_pause_ratio": metrics.mid_clause_pause_ratio,
+    }))
+
+    debrief_view: Optional[S.FeedbackView] = None
+    decision: Optional[FeedbackDecision] = None
+    if scored["communication_score"] < 1.0 and item.target_form:
+        level = sess.model.placement.estimated_cefr if sess.model.placement else CEFRLevel.A1
+        error = {
+            "category": "grammar", "error_type": "grammar", "target_form": item.target_form,
+            "is_target_form": True, "correction": item.target_form, "acceptable": False,
+            "dialectal": False, "impairs_intelligibility": False, "rule_id": None,
+            "description": f"Use the target form «{item.target_form}» for this function.",
+        }
+        decision = decide_feedback(error, phase="free", unit_target_form=item.target_form,
+                                   is_slip=False, learner_level=level)
+        sess.log.append(Event(type=EventType.CF_DELIVERED, learner_id=learner_id, timestamp=now,
+                              payload={"cf_type": decision.cf_type.value, "timing": decision.timing.value}))
+        if decision.cf_type.value != "none":
+            debrief_view = S.FeedbackView(
+                cf_type=decision.cf_type.value, timing=decision.timing.value, message=decision.message,
+                requires_reproduction=decision.requires_reproduction,
+                reproduction_prompt=decision.reproduction_prompt, target_form=decision.target_form,
+            )
+    sess.production_decision = decision
+
+    # can-do demonstrated via production (measured evidence)
+    if scored["met_task"]:
+        from app.contracts import CanDoStatus
+        sess.model.can_dos[can_do_kc] = CanDoStatus(
+            kc_id=can_do_kc, achieved=True,
+            evidence=f"production task {item.id} (comm {scored['communication_score']:.2f})",
+            last_demonstrated=now,
+        )
+
+    return S.ProductionSubmitResponse(
+        communication_score=round(scored["communication_score"], 3),
+        fluency_metrics=S.FluencyView(
+            articulation_rate=metrics.articulation_rate, mean_length_of_run=metrics.mean_length_of_run,
+            mid_clause_pause_ratio=metrics.mid_clause_pause_ratio, silent_pause_ratio=metrics.silent_pause_ratio,
+            filled_pause_ratio=metrics.filled_pause_ratio, repair_rate=metrics.repair_rate,
+        ),
+        debrief=debrief_view,
+    )
+
+
+def production_reproduce(learner_id: str, req: S.ReproduceRequest) -> S.ReproduceResponse:
+    sess = STORE.get(learner_id)
+    decision = sess.production_decision
+    closed = bool(decision) and close_loop(decision, req.text)
+    if closed:
+        sess.log.append(Event(type=EventType.REPRODUCTION, learner_id=learner_id, timestamp=_now(),
+                              payload={"target_form": req.target_form}))
+        msg = f"Modified-output loop closed — you re-produced «{req.target_form or 'the form'}». ✓"
+    else:
+        msg = f"Not yet — include the corrected form «{req.target_form or ''}» and try again."
+    return S.ReproduceResponse(closed=closed, message=msg)
+
+
+def dashboard(learner_id: str) -> S.DashboardResponse:
+    sess = STORE.get(learner_id)
+    return build_dashboard(sess.model, CURRICULUM)
