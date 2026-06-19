@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Fluency-First Spanish</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header>
+    <div class="brand">🗣️ Fluency-First Spanish <span class="tag">Stage 1 slice</span></div>
+    <nav id="nav" class="hidden">
+      <button data-screen="session" class="navbtn">Practice</button>
+      <button data-screen="production" class="navbtn">Speak</button>
+      <button data-screen="dashboard" class="navbtn">Progress</button>
+    </nav>
+  </header>
+
+  <main id="app">
+    <!-- WELCOME -->
+    <section id="screen-welcome" class="screen">
+      <h1>Build Spanish you can actually <em>speak</em>.</h1>
+      <p class="lede">This is a fluency-first engine: frequency-ordered, production-direction practice,
+        comprehensible input, spaced review (FSRS), per-skill mastery (BKT), and an honest progress model.
+        No streaks-as-the-point, no recognition-tapping, no single number gating your progress.</p>
+      <button id="start-btn" class="primary">Start — needs analysis</button>
+    </section>
+
+    <!-- ONBOARDING / NEEDS ANALYSIS (methodology 0.4, 6.2) -->
+    <section id="screen-onboarding" class="screen hidden">
+      <h2>Why are you learning Spanish?</h2>
+      <p class="hint">This sets your dialect, register, and the can-do tasks we prioritize — and seeds your
+        Ideal L2 Self (your vision of yourself speaking Spanish). It is not a quiz.</p>
+
+      <label>Primary dialect (production defaults; you'll still hear many accents)
+        <select id="f-dialect">
+          <option value="latam_general">Latin American (general)</option>
+          <option value="mexican">Mexican</option>
+          <option value="rioplatense">Rioplatense (vos)</option>
+          <option value="caribbean">Caribbean</option>
+          <option value="peninsular">Peninsular (vosotros)</option>
+        </select>
+      </label>
+
+      <label>Formality you'll mostly use
+        <select id="f-formality">
+          <option value="both">Both tú and usted</option>
+          <option value="tu">Mostly tú</option>
+          <option value="usted">Mostly usted</option>
+          <option value="vos">Vos</option>
+        </select>
+      </label>
+
+      <fieldset>
+        <legend>Priority domains (pick any)</legend>
+        <label class="chk"><input type="checkbox" value="travel" /> Travel</label>
+        <label class="chk"><input type="checkbox" value="family_heritage" /> Family / heritage</label>
+        <label class="chk"><input type="checkbox" value="work" /> Work</label>
+        <label class="chk"><input type="checkbox" value="romance" /> Partner</label>
+        <label class="chk"><input type="checkbox" value="academic" /> Academic</label>
+        <label class="chk"><input type="checkbox" value="general" checked /> General</label>
+      </fieldset>
+
+      <label>Your Ideal L2 Self — who do you want to talk to, and what do you want to do in Spanish?
+        <textarea id="f-vision" rows="3" placeholder="e.g. Chat comfortably with my partner's family in Mexico at dinner."></textarea>
+      </label>
+
+      <label>Production onset (the silent-period fork; methodology 4.6)
+        <select id="f-onset">
+          <option value="early">Speak early (default — accelerates proceduralization)</option>
+          <option value="input_heavy">Input-heavy first weeks (lower early anxiety)</option>
+        </select>
+      </label>
+
+      <button id="onboarding-next" class="primary">Continue to placement</button>
+    </section>
+
+    <!-- PLACEMENT (EI + C-test, methodology 0.3) -->
+    <section id="screen-placement" class="screen hidden">
+      <h2>Quick placement</h2>
+      <p class="hint">A short elicited-imitation + C-test battery places you with validated proxies — measured,
+        not self-reported. Fresh items each time (anti-gaming, 0.5).</p>
+      <div id="placement-progress" class="progress-row"></div>
+      <div id="placement-item" class="card"></div>
+      <div id="placement-result" class="hidden"></div>
+    </section>
+
+    <!-- SESSION / PRACTICE -->
+    <section id="screen-session" class="screen hidden">
+      <h2>Practice</h2>
+      <div id="session-meta" class="meta-row"></div>
+      <div id="session-item" class="card"></div>
+      <div id="session-feedback" class="feedback hidden"></div>
+    </section>
+
+    <!-- PRODUCTION / SPEAK -->
+    <section id="screen-production" class="screen hidden">
+      <h2>Spontaneous production</h2>
+      <p class="hint">Free production is never interrupted. You'll get one focused correction in a brief
+        debrief afterward, then re-produce it (modified-output loop; methodology 4.5).</p>
+      <div id="production-setup" class="card"></div>
+      <div id="production-task" class="card hidden"></div>
+      <div id="production-debrief" class="feedback hidden"></div>
+    </section>
+
+    <!-- DASHBOARD / OPEN LEARNER MODEL (6.7; adaptive-layer D) -->
+    <section id="screen-dashboard" class="screen hidden">
+      <h2>Your progress <span class="hint">(Open Learner Model — measured competence)</span></h2>
+      <div id="dashboard" class="dashboard"></div>
+    </section>
+  </main>
+
+  <footer>
+    <span id="learner-tag"></span>
+    <span class="muted">Methodology spec rev.3 + adaptive-layer best-practices. No vanity metrics.</span>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

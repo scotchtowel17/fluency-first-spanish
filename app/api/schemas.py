@@ -1,0 +1,198 @@
+"""API request/response view models (the frontend <-> backend contract).
+
+These are deliberately plain JSON-friendly views (strings, not enums) so the
+build-free frontend can consume them directly. They depend only on stdlib +
+pydantic, never on the engine internals.
+"""
+from __future__ import annotations
+
+from typing import Dict, List, Optional
+
+from pydantic import BaseModel
+
+
+# ---- onboarding (0.4) ----
+class OnboardingRequest(BaseModel):
+    dialect: str = "latam_general"
+    formality: str = "both"
+    domains: List[str] = ["general"]
+    ideal_l2_self: str = ""
+    production_onset: str = "early"
+
+
+class OnboardingResponse(BaseModel):
+    learner_id: str
+
+
+# ---- shared item views ----
+class CueView(BaseModel):
+    cue_type: str
+    content: str
+    is_l1: bool = False
+
+
+class ItemView(BaseModel):
+    id: str
+    item_type: str
+    skill: str
+    direction: str
+    prompt: str
+    cue: Optional[CueView] = None
+    frequency_band: Optional[int] = None
+    cefr_level: str = "A1"
+    planning_time_s: int = 0
+    time_limit_s: Optional[int] = None
+    target_form: Optional[str] = None
+    options: Optional[List[str]] = None  # only for minimal_pair
+
+
+# ---- placement (0.3) ----
+class PlacementResultView(BaseModel):
+    ei_score: float
+    c_test_score: float
+    estimated_cefr: str
+    initial_ability: float
+
+
+class PlacementNextResponse(BaseModel):
+    done: bool
+    index: int = 0
+    total: int = 0
+    item: Optional[ItemView] = None
+    result: Optional[PlacementResultView] = None
+
+
+class PlacementRespondRequest(BaseModel):
+    item_id: str
+    response: str = ""
+
+
+# ---- session / practice ----
+class SessionNextResponse(BaseModel):
+    done: bool
+    item: Optional[ItemView] = None
+    kind: Optional[str] = None  # 'review' | 'new' | 'slip_reprompt'
+    reason: Optional[str] = None
+    predicted_success: Optional[float] = None
+    kc_id: Optional[str] = None
+
+
+class AttemptRequest(BaseModel):
+    item_id: str
+    response: str = ""
+    latency_ms: Optional[int] = None
+    planning_time_used_s: float = 0.0
+
+
+class FeedbackView(BaseModel):
+    cf_type: str
+    timing: str
+    message: str
+    requires_reproduction: bool = False
+    reproduction_prompt: Optional[str] = None
+    target_form: Optional[str] = None
+
+
+class AttemptResponse(BaseModel):
+    correct: bool
+    score: float
+    kc_id: str
+    pre_mastery: float
+    post_mastery: float
+    mastered: bool
+    was_slip: bool
+    expected_hint: Optional[str] = None
+    feedback: Optional[FeedbackView] = None
+    events: List[str] = []
+
+
+# ---- production / speaking ----
+class TaskOption(BaseModel):
+    kc_id: str
+    label: str
+
+
+class TasksResponse(BaseModel):
+    tasks: List[TaskOption]
+
+
+class ProductionStartRequest(BaseModel):
+    can_do_kc: str
+    caf_target: str = "fluency"
+
+
+class ProductionTaskView(BaseModel):
+    id: str
+    prompt: str
+    planning_time_s: int
+    time_limit_s: Optional[int]
+    target_form: Optional[str] = None
+
+
+class ProductionStartResponse(BaseModel):
+    item: ProductionTaskView
+
+
+class ProductionSubmitRequest(BaseModel):
+    item_id: str
+    transcript: str = ""
+
+
+class FluencyView(BaseModel):
+    articulation_rate: float
+    mean_length_of_run: float
+    mid_clause_pause_ratio: float
+    silent_pause_ratio: float
+    filled_pause_ratio: float
+    repair_rate: float
+
+
+class ProductionSubmitResponse(BaseModel):
+    communication_score: float
+    fluency_metrics: FluencyView
+    debrief: Optional[FeedbackView] = None
+
+
+class ReproduceRequest(BaseModel):
+    text: str = ""
+    target_form: Optional[str] = None
+
+
+class ReproduceResponse(BaseModel):
+    closed: bool
+    message: str
+
+
+# ---- dashboard / OLM (6.7) ----
+class CanDoView(BaseModel):
+    kc_id: str
+    label: str
+    achieved: bool
+
+
+class KCMasteryView(BaseModel):
+    kc_id: str
+    label: str
+    p_mastery: float
+    mastered: bool
+
+
+class TriangulationView(BaseModel):
+    accuracy: float
+    comprehension: float
+
+
+class DashboardResponse(BaseModel):
+    cefr_estimate: str
+    coverage_pct: float
+    fluency: FluencyView
+    learning_hours: float
+    input_hours: float
+    can_dos: List[CanDoView]
+    kc_mastery: List[KCMasteryView]
+    kc_mastered: int
+    kc_total: int
+    triangulation: TriangulationView
+    flags: List[str]
+    proximal_goal: str
+    distal_goal: str
