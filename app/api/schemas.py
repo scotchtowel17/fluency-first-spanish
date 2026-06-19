@@ -182,6 +182,82 @@ class TriangulationView(BaseModel):
     comprehension: float
 
 
+# ---- speech layer ----
+class SpeechConsentRequest(BaseModel):
+    consented: bool = False
+    allow_training: bool = False
+    is_minor: bool = False
+
+
+class SpeechRecordRequest(BaseModel):
+    wav_base64: str = Field(..., max_length=8_000_000)  # ~6MB WAV cap
+    item_id: Optional[str] = Field(None, max_length=128)
+    can_do_kc: Optional[str] = Field(None, max_length=128)
+    target_text: Optional[str] = Field(None, max_length=2000)
+    dialect: str = Field("latam_general", max_length=40)
+
+
+class ProsodyView(BaseModel):
+    f0_mean_hz: float
+    f0_range_semitones: float
+    is_monotone: bool
+    contour_times_s: List[float]
+    contour_f0_hz: List[float]
+    stress_mark_times_s: List[float]
+
+
+class ContrastOutcomeView(BaseModel):
+    kc_id: str
+    score: float
+    functional_load: str
+    dialect_variant_accepted: bool
+    confidence: float
+
+
+class PronunciationView(BaseModel):
+    utterance_score: float
+    prosody_score: float
+    word_scores: List[float]
+    contrast_outcomes: List[ContrastOutcomeView]
+    phoneme_available: bool = False  # gated off (Stage 2)
+
+
+class SpeechFeedbackResponse(BaseModel):
+    reliable: bool
+    degraded: bool
+    transcript: str
+    fluency: "FluencyView"
+    prosody: ProsodyView
+    pronunciation: Optional[PronunciationView] = None
+    debrief: Optional["FeedbackView"] = None
+    kc_updates: List[str] = []
+    events: List[str] = []
+    rerecord_token: Optional[str] = None
+
+
+class SpeechRerecordRequest(BaseModel):
+    wav_base64: str = Field(..., max_length=8_000_000)
+    rerecord_token: str = Field(..., max_length=128)
+    target_text: Optional[str] = Field(None, max_length=2000)
+    dialect: str = Field("latam_general", max_length=40)
+
+
+class SpeechRerecordResponse(BaseModel):
+    closed: bool
+    improved: bool
+    message: str
+    articulation_rate_before: float
+    articulation_rate_after: float
+    mid_clause_pause_before: float
+    mid_clause_pause_after: float
+
+
+class PhonemeGateResponse(BaseModel):
+    unlocked: bool
+    reasons: List[str]
+    thresholds: dict
+
+
 class DashboardResponse(BaseModel):
     cefr_estimate: str
     coverage_pct: float
