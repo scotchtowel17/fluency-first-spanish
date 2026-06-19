@@ -1,0 +1,96 @@
+# Spec → module traceability (Stage 1 slice)
+
+Every in-scope `-> BUILD` directive maps to code and a test. Methodology sections
+are cited by number; adaptive-layer sections by letter (A–E). "✓ test" names the
+file that exercises it.
+
+## Methodology spec (rev.3) — pedagogy
+
+| § | Directive (abbrev) | Module(s) | Test |
+|---|---|---|---|
+| 0.1 | Utterance-fluency metrics as primary speaking KPI (artic. rate, run length, mid-clause/silent/filled pauses, repair) | `app/production/fluency.py`; `LearnerModelState.fluency` | `test_production_fluency.py` |
+| 0.3 | EI + C-test placement, fresh items, feeds learner model | `app/onboarding/placement.py` | `test_api_e2e.py`, `e2e_flow.py` |
+| 0.4 | Needs analysis → dialect/domain/formality + Ideal L2 Self seed | `app/onboarding/needs.py` | `test_api_e2e.py` |
+| 0.5 | Anti-gaming: triangulate, no single proxy gates; divergence flagged | `LearnerModelState` triangulation; `app/eval/detectors.divergence`; `app/onboarding/dashboard.py` | `test_eval_harness.py` |
+| 1.1 | Comprehensible-input library at 95–98% coverage; input hours tracked | `app/content/*`; curriculum RWL items; `input_minutes` | `test_content_validator.py` |
+| 1.2 | Daily spontaneous production (non-negotiable) | `app/production/tasks.py`; `/api/production/*` | `test_api_e2e.py` |
+| 1.4 | Task-complexity + CAF trade-off + pre-task planning dial | `app/production/tasks.build_task` (fluency=no-plan+time-pressure; accuracy/complexity=planning) | `test_production_*` |
+| 1.6 | Skill-specificity: train target skill in its modality | `Item.skill/direction`; policy serves productive for active use | `test_engine_policy.py` |
+| 1.7 | Timed production / automatization | verb-form `time_limit_s=5`; `rating_from_outcome` | `test_engine_fsrs.py` |
+| 1.8 | Chunks/collocations as units | KCType.CHUNK; `_CHUNKS` | `test_contracts.py` |
+| 2.1 | FSRS scheduling at ~90% retention over words/chunks/verb-forms/constructions | `app/engine/fsrs.py`; `FSRSParameters.request_retention=0.90` | `test_engine_fsrs.py` |
+| 2.2 | Production-based retrieval default; receptive scaffold on first exposure only | `app/engine/policy._new_material` | `test_engine_policy.py` |
+| 2.3 | Productive-direction default; receptive only for comprehension/scaffold | `Item.direction` validator; `policy._new_material` (productive pool) | `test_contracts.py`, `test_engine_policy.py` |
+| 2.4 | Frequency-ordered vocab; coverage % dashboard | `app/data/frequency_es.py`; `dashboard.coverage_pct` | `test_contracts.py` |
+| 2.6 | High-freq verb FORMS as SRS items; cloze-in-context + timed | KCType.VERB_FORM; verb-form items | `test_contracts.py` |
+| 2.9 | Constructions as productive cloze/transformation (no MCQ) | construction items (CLOZE/TRANSFORMATION) | `test_contracts.py` |
+| 2.10 | Image meaning for concrete vocab; L1 gloss only abstract | `Cue`; curriculum cue selection | `test_contracts.py::test_concrete_lexemes_prefer_image_cue` |
+| 3.1 | Honest hours-to-milestone roadmap | `constants.FSI_MILESTONES_HOURS`; dashboard | `e2e_flow.py` |
+| 3.3 | Phonological contrasts via HVPT minimal pairs | KCType.PHONOLOGICAL_CONTRAST; MINIMAL_PAIR items | `test_contracts.py` |
+| 3.5 | Grammar sequence (ser/estar→pret→imp→contrast→por/para→subj) | `app/data/curriculum.build_prereq_graph` | `test_contracts.py::test_prereq_graph_*` |
+| 4.2 | Pronunciation intelligibility-not-nativeness; ASR non-gating | `feedback.decide_feedback` pronunciation gate | `test_production_feedback.py` |
+| 4.5 | CF policy: recast/prompt by type, deferred timing, one correction, modified-output loop | `app/production/feedback.py` | `test_production_feedback.py` |
+| 4.6 | Controlled→free; production-onset fork | `NeedsProfile.production_onset`; controlled vs free phase | `test_production_feedback.py` |
+| 6.2 | Ideal L2 Self seeded + surfaced | `needs.ideal_l2_self`; dashboard distal goal | `test_api_e2e.py` |
+| 6.7 | Honest dashboard: can-do + CEFR + fluency + hours + proximal/distal | `app/onboarding/dashboard.py`; `app/web` | `test_api_e2e.py`, `e2e_flow.py` |
+| 7.1 | Functional/can-do syllabus | KCType.CAN_DO_FUNCTION | `test_contracts.py` |
+| 7.3 | LLM input behind frequency allowlist + post-gen coverage check + regen | `app/content/validator.py` | `test_content_validator.py`, `test_content_redteam.py` |
+| 7.7 | Verify comprehension (not play-time) | `app/content/comprehension.py`; COMPREHENSION_CHECK | `test_content_validator.py` |
+| 8.3 | Avoid recognition-tap/MCQ/persistent L1 overlay | no MCQ item types; `Cue.is_l1` discipline; SPA renders gloss tap-style not overlay | `test_contracts.py` |
+
+## Adaptive-learning-layer best-practices — mechanism
+
+| § | Directive | Module(s) | Test |
+|---|---|---|---|
+| A | KC schema + Q-matrix (lexeme/construction/can-do/phonological) + acyclic prereq graph | `app/contracts/kc.py`; `app/data/curriculum.py` | `test_contracts.py` |
+| A | BKT per KC, guess<0.3 / slip<0.1, mastery P≥0.95 | `app/engine/bkt.py`; `BKTParams` guards | `test_engine_bkt.py` |
+| A | Elo joint ability/difficulty cold-start | `app/engine/elo.py` | `test_engine_elo.py` |
+| A | FSRS family for *when* | `app/engine/fsrs.py` | `test_engine_fsrs.py` |
+| B | Mastery threshold 0.95; gentle-slope task selection | `policy._new_material` | `test_engine_policy.py` |
+| B | Target success ≈ 85% for new material | `policy` + `predicted_success`; `constants.TARGET_SUCCESS_RATE` | `test_engine_simulation.py` |
+| B | Prerequisite-graph constraint (outer fringe / ready-to-learn) | `PrerequisiteGraph.outer_fringe`; policy | `test_engine_policy.py`, `test_contracts.py` |
+| B | DDA: cap step-to-step difficulty change | `policy` `difficulty_step_cap` + `last_served_difficulty` | `test_engine_policy.py` |
+| C | Error vs slip (miss on mastered = slip, not re-teach) | `update_bkt` `was_slip`; `policy._slip_reprompt` | `test_engine_bkt.py` |
+| C | CF type & timing | `app/production/feedback.py` | `test_production_feedback.py` |
+| C | Wheel-spinning (~8–10), gaming, carelessness detectors | `app/eval/detectors.py`; `WHEEL_SPIN_THRESHOLD=9` | `test_eval_harness.py` |
+| D | North-star = delayed/transfer gain, not engagement; A/B + Goodhart guard | `app/eval/harness.py` (replay, ABTest) | `test_eval_harness.py` |
+| D | Open Learner Model w/ limited learner control | `app/onboarding/dashboard.py`; `app/web` OLM panels | `test_api_e2e.py` |
+| D | Subgroup fairness (ABROCA) | `app/eval/fairness.py` | `test_eval_harness.py` |
+| D/E | LLM behind guards: validate before serving; difficulty from measurement model, not LLM | `app/content/validator.py`; `Item.is_servable`; `Item.elo_difficulty` set by engine | `test_content_redteam.py` |
+| E | Cold-start: population priors + short adaptive placement | `BKTParams` defaults; `placement` → Elo seed | `test_api_e2e.py` |
+| E | Inner/outer loop split | outer=`policy.select_next`; inner=`update_after_attempt`+`feedback` | `test_engine_*`, `test_production_*` |
+
+## Deviations from spec (justified)
+
+1. **Implementation language: Python, not a JS/TS web stack.** The environment had no
+   Node/Homebrew (only Python 3.9 + pip + git). Python is equally able to satisfy every
+   directive (it is the natural language for the BKT/Elo/FSRS engine) and the frontend is
+   build-free vanilla JS, browser-loadable with zero bundler. No pedagogy/mechanism
+   directive is affected.
+2. **LLM provider is deterministic by default (no live key).** No `ANTHROPIC_API_KEY` was
+   available. Per adaptive-layer D/E, the *validator/guard* is the load-bearing, tested
+   component ("no unvalidated LLM content reaches a learner; difficulty set by the
+   measurement model, never LLM self-rating"). The content pipeline runs a deterministic
+   in-band provider behind the guard plus a wired (inactive) `AnthropicProvider`, and the
+   guard is red-teamed. This satisfies the directive without a live key.
+3. **Real E2E run driven over live HTTP, not via in-browser clicks.** All three browser
+   channels were unavailable in this environment (Preview MCP sandbox cannot read the
+   project to host the Python server; no Chrome extension connected; computer-use access
+   request timed out). The real end-to-end run therefore drove the exact endpoints the SPA
+   calls over the live TCP server (`scripts/e2e_flow.py` → `runs/e2e_trace.md`), exercising
+   onboarding→placement→practice→production→reproduction→dashboard with guardrail asserts.
+   This validates the deployed path; it is not a defect in the app.
+
+## Known gaps (next slice)
+
+- **Input-as-a-channel scheduling.** The comprehensible-input items (reading-while-listening,
+  extensive reading) and validator/comprehension checks are built and tested, but the
+  Stage-1 practice loop schedules retrieval practice (productive-direction default, 2.3),
+  so input items (which share KCs with lexemes) aren't surfaced in a pure practice burst —
+  `input_hours` reads 0 until input is scheduled as its own channel. This is the clearest
+  Stage-2 wiring task.
+- **CF target-form prompts** downgrade to a clarification request unless the target maps to a
+  curated grammar rule (anti-hallucination conservatism). Expanding the curated rule table /
+  passing rule tags from the unit layer would let more target forms get an output-pushing prompt.
+- ASR/audio is represented by text transcripts standing in for speech (fluency annotation is
+  synthesized from text); real audio + forced alignment is Stage 2 (pronunciation HVPT).
