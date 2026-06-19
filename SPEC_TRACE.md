@@ -94,3 +94,28 @@ file that exercises it.
   passing rule tags from the unit layer would let more target forms get an output-pushing prompt.
 - ASR/audio is represented by text transcripts standing in for speech (fluency annotation is
   synthesized from text); real audio + forced alignment is Stage 2 (pronunciation HVPT).
+
+## Battle-testing & optimization (QA pass)
+
+Beyond the adversarial review, a stress/robustness/performance pass ([tests/test_stress.py](tests/test_stress.py),
+[scripts/stress_load.py](scripts/stress_load.py)) found and fixed three real issues:
+
+1. **Correctness — prerequisite bypass via multi-KC items (caught by long-run invariant fuzzing).**
+   A can-do KC could reach mastery before its prerequisites because a multi-KC item served for a
+   different (prereq-satisfied) KC advanced *all* its KCs. Fixed by gating the BKT/FSRS/can-do write
+   path on prerequisite satisfaction (`update_after_attempt`): a co-KC is only advanced once its own
+   prerequisites are mastered. Verified: 4000-step perfect learner and noisy learners show **zero
+   prerequisite violations**; simulation still converges into [0.70, 0.95].
+2. **Concurrency — data races in the in-memory store.** FastAPI runs the sync endpoints in a
+   threadpool; the shared `SessionStore` (`_counter`, per-learner dict mutation) raced under load.
+   Fixed with a global re-entrant lock serializing all state mutations. Verified: **120 concurrent
+   learners, 10,200 requests, 0 id collisions, 0 cross-learner contamination, 0 5xx**.
+3. **Performance — 8× faster onboarding.** `STORE.create` deep-copied all 201 Pydantic items per
+   learner (~3.7ms). The engine only mutates the scalar `elo_difficulty`, so a shallow copy is
+   sufficient and isolated — **3.69ms → 0.43ms**. Also bounded the per-learner fluency history lists
+   to a recent window (no unbounded memory in long-lived sessions).
+
+Latency under 120-thread load: p50 20ms / p95 28ms / 1543 req/s (the p50 is global-lock serialization
+under synthetic hammering, far above human-paced use). **Remaining production notes** (not bugs):
+per-learner locks would raise concurrent throughput; the in-memory event log would be persisted +
+truncated in production (it is the harness audit trail, kept whole in the slice).

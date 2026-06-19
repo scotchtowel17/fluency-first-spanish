@@ -266,9 +266,21 @@ def update_after_attempt(
     score = attempt.score if attempt.score is not None else (1.0 if correct else 0.0)
 
     kc_ids = list(item.kc_ids)
+    # Prerequisite gate: a multi-KC item must NOT let a co-KC advance toward mastery
+    # while that co-KC's own prerequisites are unmastered. Only update KCs whose
+    # prerequisites are all currently mastered (the fringe target always qualifies).
+    mastered_snapshot = learner.mastered_kcs()
+
+    def _prereq_ok(kc_id: str) -> bool:
+        if curriculum is None:
+            return True
+        return curriculum.prereq_graph.prerequisites_of(kc_id).issubset(mastered_snapshot)
+
+    update_kcs = [kc for kc in kc_ids if _prereq_ok(kc)]
+
     # ---- BKT per KC ---- #
     any_slip = False
-    for kc_id in kc_ids:
+    for kc_id in update_kcs:
         params = None
         if curriculum is not None and kc_id in curriculum.kcs:
             params = curriculum.kcs[kc_id].default_bkt
@@ -303,13 +315,13 @@ def update_after_attempt(
     # record pre/post/was_slip on the attempt (first KC, for the log)
     if kc_ids:
         primary = kc_ids[0]
-        st = learner.bkt[primary]
-        attempt.post_mastery = st.p_mastery
+        if primary in learner.bkt:
+            attempt.post_mastery = learner.bkt[primary].p_mastery
         attempt.was_slip = any_slip or attempt.was_slip
 
-    # ---- FSRS per KC ---- #
+    # ---- FSRS per KC (same prerequisite gate) ---- #
     rating = fsrs_mod.rating_from_outcome(correct, attempt.latency_ms, item.time_limit_s)
-    for kc_id in kc_ids:
+    for kc_id in update_kcs:
         card = learner.ensure_card(kc_id)
         learner.cards[kc_id] = fsrs_mod.review(card, rating, now)
 
@@ -343,8 +355,9 @@ def update_after_attempt(
         learner.rolling_comprehension.push(1.0 if correct else 0.0)
 
     # ---- can-do / triangulation: a CAN_DO_FUNCTION KC demonstrated ---- #
+    # Only credit can-dos whose prerequisites are met (same gate as mastery).
     if curriculum is not None:
-        for kc_id in kc_ids:
+        for kc_id in update_kcs:
             kc = curriculum.kcs.get(kc_id)
             if kc is not None and kc.kc_type == KCType.CAN_DO_FUNCTION and correct:
                 learner.can_dos[kc_id] = CanDoStatus(

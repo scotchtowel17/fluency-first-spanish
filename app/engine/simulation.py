@@ -121,8 +121,10 @@ def run_simulation(n_learners: int = 5, n_steps: int = 400, seed: int = 0) -> Di
 
     for li in range(n_learners):
         # per-learner item copy: the engine mutates item.elo_difficulty in place,
-        # so a shared bank would leak one learner's difficulty estimates into the next.
-        items = {iid: it.model_copy(deep=True) for iid, it in base_items.items()}
+        # so a shared bank would leak one learner's difficulty estimates into the
+        # next. A shallow copy isolates the scalar elo_difficulty (nested fields are
+        # read-only) and is much cheaper than a deep copy.
+        items = {iid: it.model_copy() for iid, it in base_items.items()}
         rng = random.Random(seed * 1000 + li)
         synth = SyntheticLearner(curriculum, rng, learner_id=f"sim_{li}")
         learner = LearnerModelState(

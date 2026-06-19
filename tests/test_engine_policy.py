@@ -186,9 +186,13 @@ def test_update_after_attempt_slip_event(cur_items, learner):
 
 def test_update_after_attempt_wheel_spin_flag(cur_items, learner):
     curriculum, items = cur_items
-    kc_id = "con.subjunctive_chunks"
+    # Use a ROOT KC (no prerequisites) — wheel-spin applies to KCs the learner can
+    # actually access; the prerequisite gate (correctly) skips locked KCs entirely.
+    kc_id = "lex.casa"
+    assert not curriculum.prereq_graph.prerequisites_of(kc_id)
     item_id = next(
-        iid for iid in curriculum.q_matrix.items_for_kc(kc_id) if items[iid].is_servable
+        iid for iid in curriculum.q_matrix.items_for_kc(kc_id)
+        if items[iid].is_servable and items[iid].kc_ids == [kc_id]
     )
     item = items[item_id]
     flagged = False

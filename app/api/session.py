@@ -16,11 +16,29 @@ Notable integration decisions (from the workstream integrator notes):
 """
 from __future__ import annotations
 
+import functools
 import re
+import threading
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
+
+# FastAPI runs these sync endpoints in a threadpool, so the in-memory store is
+# shared across worker threads. A single re-entrant lock serializes all state
+# mutations (each op is sub-millisecond, so throughput is ample) — eliminating
+# learner-id collisions and dict-mutation races. A per-learner lock would scale
+# better; the global lock is the simplest correct choice for this slice.
+_STORE_LOCK = threading.RLock()
+
+
+def _synchronized(fn):
+    @functools.wraps(fn)
+    def _wrap(*args, **kwargs):
+        with _STORE_LOCK:
+            return fn(*args, **kwargs)
+
+    return _wrap
 
 from app.api import schemas as S
 from app.contracts import (
@@ -118,16 +136,21 @@ class SessionStore:
         return self._sessions[learner_id]
 
     def create(self, req: S.OnboardingRequest) -> str:
-        self._counter += 1
-        learner_id = f"L{self._counter:04d}"
+        with _STORE_LOCK:
+            self._counter += 1
+            learner_id = f"L{self._counter:04d}"
         now = _now()
         needs: NeedsProfile = build_needs_profile(
             req.dialect, req.formality, req.domains, req.ideal_l2_self,
             req.production_onset, CURRICULUM,
         )
         model = LearnerModelState(learner_id=learner_id, created_at=now, updated_at=now, needs=needs)
-        # deep copy items per learner; seed cold-start difficulty from CEFR (measurement-model prior)
-        items = {iid: it.model_copy(deep=True) for iid, it in _ITEMS.items()}
+        # Per-learner item instances so the engine's in-place elo_difficulty update
+        # stays isolated. A SHALLOW copy suffices and is ~8x cheaper than deep: the
+        # only field the engine mutates is the scalar elo_difficulty (a new attribute
+        # binding on each learner's own instance); nested cue/expected/kc_ids are
+        # read-only. Seed cold-start difficulty from CEFR (measurement-model prior).
+        items = {iid: it.model_copy() for iid, it in _ITEMS.items()}
         for it in items.values():
             it.elo_difficulty = cefr_to_difficulty(it.cefr_level)
         sess = LearnerSession(
@@ -190,6 +213,7 @@ def _to_item_view(item: Item) -> S.ItemView:
 # Placement (0.3)
 # --------------------------------------------------------------------------- #
 
+@_synchronized
 def placement_next(learner_id: str) -> S.PlacementNextResponse:
     sess = STORE.get(learner_id)
     total = len(sess.placement_order)
@@ -219,6 +243,7 @@ def placement_next(learner_id: str) -> S.PlacementNextResponse:
     return S.PlacementNextResponse(done=False, index=sess.placement_idx, total=total, item=_to_item_view(item))
 
 
+@_synchronized
 def placement_respond(learner_id: str, item_id: str, response: str) -> dict:
     sess = STORE.get(learner_id)
     item = sess.items[item_id]
@@ -238,6 +263,7 @@ def placement_respond(learner_id: str, item_id: str, response: str) -> dict:
 # Session / practice
 # --------------------------------------------------------------------------- #
 
+@_synchronized
 def session_next(learner_id: str) -> S.SessionNextResponse:
     sess = STORE.get(learner_id)
     now = _now()
@@ -271,11 +297,20 @@ def _build_error(item: Item) -> dict:
     }
 
 
+@_synchronized
 def session_attempt(learner_id: str, req: S.AttemptRequest) -> S.AttemptResponse:
     sess = STORE.get(learner_id)
     item = sess.items[req.item_id]
     now = _now()
-    primary = item.kc_ids[0]
+    # The "focus" KC for reporting is the first kc_id whose prerequisites are met
+    # — i.e. the one the engine will actually advance (a multi-KC item's first KC
+    # may be a prereq-gated co-KC that the write path correctly skips).
+    mastered_now = sess.model.mastered_kcs()
+    primary = next(
+        (k for k in item.kc_ids
+         if CURRICULUM.prereq_graph.prerequisites_of(k).issubset(mastered_now)),
+        item.kc_ids[0],
+    )
     prior = sess.model.bkt.get(primary)
     is_first = prior is None or prior.opportunities == 0
     pre_mastery = prior.p_mastery if prior else (
@@ -304,7 +339,9 @@ def session_attempt(learner_id: str, req: S.AttemptRequest) -> S.AttemptResponse
         ItemType.RECEPTIVE_RECALL, ItemType.COMPREHENSION_CHECK, ItemType.DICTATION):
         sess.model.input_minutes += 1.0
 
-    post = sess.model.bkt[primary]
+    post = sess.model.bkt.get(primary)
+    post_mastery = post.p_mastery if post else pre_mastery
+    mastered = bool(post and post.mastered)
     feedback_view: Optional[S.FeedbackView] = None
     if not correct and item.item_type not in (ItemType.COMPREHENSION_CHECK,):
         level = sess.model.placement.estimated_cefr if sess.model.placement else CEFRLevel.A1
@@ -326,8 +363,8 @@ def session_attempt(learner_id: str, req: S.AttemptRequest) -> S.AttemptResponse
 
     return S.AttemptResponse(
         correct=correct, score=score, kc_id=primary,
-        pre_mastery=round(pre_mastery, 3), post_mastery=round(post.p_mastery, 3),
-        mastered=post.mastered, was_slip=attempt.was_slip, expected_hint=hint,
+        pre_mastery=round(pre_mastery, 3), post_mastery=round(post_mastery, 3),
+        mastered=mastered, was_slip=attempt.was_slip, expected_hint=hint,
         feedback=feedback_view, events=[e.type.value for e in events],
     )
 
@@ -336,6 +373,7 @@ def session_attempt(learner_id: str, req: S.AttemptRequest) -> S.AttemptResponse
 # Production / speaking
 # --------------------------------------------------------------------------- #
 
+@_synchronized
 def production_tasks(learner_id: str) -> S.TasksResponse:
     sess = STORE.get(learner_id)
     target = sess.model.needs.target_can_dos or [
@@ -348,6 +386,7 @@ def production_tasks(learner_id: str) -> S.TasksResponse:
     return S.TasksResponse(tasks=tasks)
 
 
+@_synchronized
 def production_start(learner_id: str, req: S.ProductionStartRequest) -> S.ProductionStartResponse:
     sess = STORE.get(learner_id)
     kc = CURRICULUM.kcs[req.can_do_kc]
@@ -389,6 +428,7 @@ def _annotation_from_text(transcript: str) -> UtteranceAnnotation:
     )
 
 
+@_synchronized
 def production_submit(learner_id: str, req: S.ProductionSubmitRequest) -> S.ProductionSubmitResponse:
     sess = STORE.get(learner_id)
     item = sess.production_item
@@ -402,11 +442,18 @@ def production_submit(learner_id: str, req: S.ProductionSubmitRequest) -> S.Prod
     ann = _annotation_from_text(req.transcript)
     metrics = extract_fluency(ann)
     sess.model.fluency = update_running_fluency(sess.model.fluency, metrics)
-    sess.model.articulation_rate_history.append(metrics.articulation_rate)
     acc_now = sess.model.rolling_accuracy.mean() or 0.0
     # paired (speed, accuracy) on ONE timeline so the divergence guard compares
     # like-for-like observations rather than two differently-cadenced lists (0.5).
+    # Bounded to a recent window so a long-lived session can't grow memory without
+    # limit (and divergence is then a recent-trend check, which is what we want).
+    _FLUENCY_HISTORY_CAP = 200
+    sess.model.articulation_rate_history.append(metrics.articulation_rate)
     sess.model.fluency_accuracy_pairs.append([metrics.articulation_rate, acc_now])
+    if len(sess.model.articulation_rate_history) > _FLUENCY_HISTORY_CAP:
+        sess.model.articulation_rate_history = sess.model.articulation_rate_history[-_FLUENCY_HISTORY_CAP:]
+    if len(sess.model.fluency_accuracy_pairs) > _FLUENCY_HISTORY_CAP:
+        sess.model.fluency_accuracy_pairs = sess.model.fluency_accuracy_pairs[-_FLUENCY_HISTORY_CAP:]
     sess.model.learning_minutes += (item.time_limit_s or 30) / 60.0 + item.planning_time_s / 60.0
     sess.log.append(Event(type=EventType.FLUENCY_SAMPLE, learner_id=learner_id, timestamp=now, payload={
         "articulation_rate": metrics.articulation_rate, "mean_length_of_run": metrics.mean_length_of_run,
@@ -476,6 +523,7 @@ def production_submit(learner_id: str, req: S.ProductionSubmitRequest) -> S.Prod
     )
 
 
+@_synchronized
 def production_reproduce(learner_id: str, req: S.ReproduceRequest) -> S.ReproduceResponse:
     sess = STORE.get(learner_id)
     decision = sess.production_decision
@@ -489,6 +537,7 @@ def production_reproduce(learner_id: str, req: S.ReproduceRequest) -> S.Reproduc
     return S.ReproduceResponse(closed=closed, message=msg)
 
 
+@_synchronized
 def dashboard(learner_id: str) -> S.DashboardResponse:
     sess = STORE.get(learner_id)
     return build_dashboard(sess.model, CURRICULUM)
