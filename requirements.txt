@@ -1,0 +1,10 @@
+# Fluency-First Spanish — Stage 1 vertical slice
+# Python 3.9 compatible. No Node/bundler: frontend is build-free vanilla JS.
+fastapi>=0.110,<0.116
+uvicorn>=0.27,<0.31
+pydantic>=2.5,<3
+httpx>=0.26,<0.28
+pytest>=8.0,<9
+# Optional real LLM provider (content pipeline). Inactive without ANTHROPIC_API_KEY;
+# the deterministic provider + validator guards are what the slice depends on and tests.
+anthropic>=0.34,<1

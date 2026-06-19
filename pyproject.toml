@@ -1,0 +1,10 @@
+[project]
+name = "fluency-first-spanish"
+version = "0.1.0"
+description = "Fluency-first Spanish learning app — Stage 1 core fluency engine + cold-start adaptive engine"
+requires-python = ">=3.9"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = ["ignore::DeprecationWarning"]
