@@ -185,11 +185,13 @@ def test_score_production_empty_transcript():
     assert res["focused_form"] is None
 
 
-def test_score_production_no_keywords_scores_attempt():
+def test_score_production_no_keywords_is_not_auto_passed():
+    # With no keyword checklist there is no positive evidence the message got
+    # across, so a can-do must NOT be credited (dashboard shows MEASURED competence;
+    # adversarial-review finding production-empty-keywords-auto-pass).
     res = score_production("dije algo en español")
-    assert res["communication_score"] == 1.0
-    assert res["met_task"] is True
-    assert res["focused_form"] is None
+    assert res["communication_score"] == 0.0
+    assert res["met_task"] is False
 
 
 def test_score_production_at_most_one_focused_form():

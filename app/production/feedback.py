@@ -24,6 +24,7 @@ a possibly hallucinated correction (intelligibility/honesty over false rules).
 """
 from __future__ import annotations
 
+import re
 import unicodedata
 from dataclasses import dataclass
 from typing import Dict, List, Optional
@@ -84,21 +85,18 @@ GRAMMAR_RULES: Dict[str, GrammarRule] = {
     ),
 }
 
-# Keywords that let us recognize which rule an error pertains to when the error
-# dict does not name a rule_id explicitly.
+# Tag-like cues that let us recognize which rule an error pertains to when the
+# error dict does not name a rule_id explicitly. These are matched as WHOLE TOKENS
+# over the STRUCTURED category/error_type fields only — never over free text or the
+# correction string — so ordinary Spanish vocabulary (e.g. "importante" containing
+# "por", "serio" containing "ser") can no longer trigger a false rule match and a
+# hallucinated correction. Bare single-word Spanish cues are deliberately excluded.
 _RULE_KEYWORDS: Dict[str, List[str]] = {
-    "ser_estar": ["ser", "estar", "ser_estar", "ser/estar"],
-    "gender_agreement": ["gender", "gender_agreement", "concordancia de genero", "agreement_gender"],
-    "number_agreement": ["number", "number_agreement", "plural"],
-    "preterite_imperfect": [
-        "preterite",
-        "imperfect",
-        "preterite_imperfect",
-        "preterit",
-        "imperfecto",
-        "preterito",
-    ],
-    "por_para": ["por", "para", "por_para", "por/para"],
+    "ser_estar": ["ser_estar", "ser estar"],
+    "gender_agreement": ["gender_agreement", "agreement_gender", "gender"],
+    "number_agreement": ["number_agreement", "number"],
+    "preterite_imperfect": ["preterite_imperfect", "preterite", "imperfect", "preterit"],
+    "por_para": ["por_para", "por para"],
 }
 
 
@@ -115,19 +113,18 @@ def _match_rule(error: dict) -> Optional[GrammarRule]:
     if rule_id and rule_id in GRAMMAR_RULES:
         return GRAMMAR_RULES[rule_id]
 
-    # 2) keyword inference over category/target_form/description.
-    haystack_parts = [
-        str(error.get("category", "")),
-        str(error.get("error_type", "")),
-        str(error.get("target_form", "")),
-        str(error.get("description", "")),
-    ]
-    haystack = _strip_accents(" ".join(haystack_parts).lower())
+    # 2) keyword inference over the STRUCTURED category/error_type tags ONLY (never
+    #    free text or the correction), matched as whole tokens. This prevents a
+    #    lexical error whose text merely contains "por"/"ser" from being coerced
+    #    into a grammar correction (anti-hallucination, 4.5 / 4.3).
+    haystack = _strip_accents(
+        " ".join([str(error.get("category", "")), str(error.get("error_type", ""))]).lower()
+    )
+    tokens = set(re.findall(r"[a-z_]+", haystack))
     for rid, keywords in _RULE_KEYWORDS.items():
         for kw in keywords:
-            kw_norm = _strip_accents(kw.lower())
-            # word-ish containment; keep it simple and deterministic.
-            if kw_norm and kw_norm in haystack:
+            kw_tokens = re.findall(r"[a-z_]+", _strip_accents(kw.lower()))
+            if kw_tokens and all(t in tokens for t in kw_tokens):
                 return GRAMMAR_RULES[rid]
     return None
 
@@ -236,12 +233,15 @@ def decide_feedback(
 
     # 2) Grammar verification gate: if we cannot confidently match a curated rule
     #    with a concrete correction, DOWNGRADE rather than hallucinate.
+    # Gate is_grammar on the DECLARED category only. A matched curated rule is a
+    # refinement WITHIN grammar handling, never a trigger that reclassifies a
+    # lexical error as grammar (which would assert an irrelevant rule cue).
     is_grammar = str(error.get("category", error.get("error_type", ""))).lower() in {
         "grammar",
         "morphosyntax",
         "syntax",
         "agreement",
-    } or rule is not None
+    }
     if is_grammar and not verify_grammar(error):
         # Not confident: ask for clarification instead of asserting a rule.
         timing = CFTiming.IMMEDIATE if phase == "controlled" else CFTiming.DEFERRED_DEBRIEF

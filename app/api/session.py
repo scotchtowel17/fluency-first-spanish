@@ -194,16 +194,20 @@ def placement_next(learner_id: str) -> S.PlacementNextResponse:
     sess = STORE.get(learner_id)
     total = len(sess.placement_order)
     if sess.placement_idx >= total:
-        result = finalize_placement(sess.placement_records)
-        sess.model.placement = result
-        sess.model.elo.ability = result.initial_ability  # seed cold-start ability
-        now = _now()
-        sess.model.placement.measured_at = now
-        sess.log.append(Event(type=EventType.PLACEMENT_DONE, learner_id=learner_id, timestamp=now,
-                              payload={"estimated_cefr": result.estimated_cefr.value}))
-        # pre-measurement for the Goodhart harness (delayed-gain baseline)
-        sess.log.append(Event(type=EventType.MEASUREMENT, learner_id=learner_id, timestamp=now,
-                              payload={"ei": result.ei_score, "c_test": result.c_test_score, "fluency": 0.0}))
+        # Finalize EXACTLY ONCE; this GET is idempotent after completion (re-calls
+        # must not re-seed ability / re-emit baseline events).
+        if sess.model.placement is None:
+            result = finalize_placement(sess.placement_records)
+            now = _now()
+            result.measured_at = now
+            sess.model.placement = result
+            sess.model.elo.ability = result.initial_ability  # seed cold-start ability
+            sess.log.append(Event(type=EventType.PLACEMENT_DONE, learner_id=learner_id, timestamp=now,
+                                  payload={"estimated_cefr": result.estimated_cefr.value}))
+            # pre-measurement for the Goodhart harness (delayed-gain baseline)
+            sess.log.append(Event(type=EventType.MEASUREMENT, learner_id=learner_id, timestamp=now,
+                                  payload={"ei": result.ei_score, "c_test": result.c_test_score, "fluency": 0.0}))
+        result = sess.model.placement
         return S.PlacementNextResponse(
             done=True, index=total, total=total,
             result=S.PlacementResultView(
@@ -399,23 +403,48 @@ def production_submit(learner_id: str, req: S.ProductionSubmitRequest) -> S.Prod
     metrics = extract_fluency(ann)
     sess.model.fluency = update_running_fluency(sess.model.fluency, metrics)
     sess.model.articulation_rate_history.append(metrics.articulation_rate)
+    acc_now = sess.model.rolling_accuracy.mean() or 0.0
+    # paired (speed, accuracy) on ONE timeline so the divergence guard compares
+    # like-for-like observations rather than two differently-cadenced lists (0.5).
+    sess.model.fluency_accuracy_pairs.append([metrics.articulation_rate, acc_now])
     sess.model.learning_minutes += (item.time_limit_s or 30) / 60.0 + item.planning_time_s / 60.0
     sess.log.append(Event(type=EventType.FLUENCY_SAMPLE, learner_id=learner_id, timestamp=now, payload={
         "articulation_rate": metrics.articulation_rate, "mean_length_of_run": metrics.mean_length_of_run,
         "mid_clause_pause_ratio": metrics.mid_clause_pause_ratio,
+    }))
+    # post-task MEASUREMENT so the Goodhart harness can compute delayed/transfer
+    # gain (the north-star metric) as post - pre against the placement baseline.
+    sess.log.append(Event(type=EventType.MEASUREMENT, learner_id=learner_id, timestamp=now, payload={
+        "ei": acc_now, "c_test": sess.model.rolling_comprehension.mean() or 0.0,
+        "fluency": metrics.articulation_rate,
     }))
 
     debrief_view: Optional[S.FeedbackView] = None
     decision: Optional[FeedbackDecision] = None
     if scored["communication_score"] < 1.0 and item.target_form:
         level = sess.model.placement.estimated_cefr if sess.model.placement else CEFRLevel.A1
-        error = {
-            "category": "grammar", "error_type": "grammar", "target_form": item.target_form,
-            "is_target_form": True, "correction": item.target_form, "acceptable": False,
-            "dialectal": False, "impairs_intelligibility": False, "rule_id": None,
-            "description": f"Use the target form «{item.target_form}» for this function.",
-        }
-        decision = decide_feedback(error, phase="free", unit_target_form=item.target_form,
+        tf_used = _norm(item.target_form) in set(_norm(req.transcript).split())
+        if tf_used:
+            # Target form WAS attempted: the message got across; remaining issues are
+            # minor/global -> RECAST (flow-preserving), per 4.5. (unit_target_form=None
+            # so decide_feedback routes off-target.)
+            error = {
+                "category": "lexical", "error_type": "lexical", "target_form": item.target_form,
+                "is_target_form": False, "correction": item.target_form, "acceptable": False,
+                "dialectal": False, "impairs_intelligibility": False, "rule_id": None,
+                "description": "minor phrasing could be more idiomatic",
+            }
+            unit_tf = None
+        else:
+            # Target form missing: output-pushing PROMPT on the unit's focused form.
+            error = {
+                "category": "grammar", "error_type": "grammar", "target_form": item.target_form,
+                "is_target_form": True, "correction": item.target_form, "acceptable": False,
+                "dialectal": False, "impairs_intelligibility": False, "rule_id": None,
+                "description": f"Use the target form «{item.target_form}» for this function.",
+            }
+            unit_tf = item.target_form
+        decision = decide_feedback(error, phase="free", unit_target_form=unit_tf,
                                    is_slip=False, learner_level=level)
         sess.log.append(Event(type=EventType.CF_DELIVERED, learner_id=learner_id, timestamp=now,
                               payload={"cf_type": decision.cf_type.value, "timing": decision.timing.value}))

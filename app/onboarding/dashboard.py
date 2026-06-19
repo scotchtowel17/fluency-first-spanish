@@ -78,7 +78,12 @@ def build_dashboard(learner: LearnerModelState, curriculum: Curriculum) -> Dashb
 
     # flags: divergence (speed up + accuracy down) and wheel-spinning
     flags: List[str] = []
-    if divergence(learner.articulation_rate_history, learner.rolling_accuracy.values):
+    # Compare speed vs accuracy on ONE paired timeline (each production sample
+    # recorded (articulation_rate, accuracy_snapshot) together) — not two lists
+    # of different lengths/cadences.
+    speed_series = [p[0] for p in learner.fluency_accuracy_pairs]
+    acc_series = [p[1] for p in learner.fluency_accuracy_pairs]
+    if divergence(speed_series, acc_series):
         flags.append("Articulation rate rose while accuracy fell — flagged as metric divergence, "
                      "NOT counted as progress (Goodhart guard, 0.5).")
     spinning = [kc_id for kc_id, st in learner.bkt.items()

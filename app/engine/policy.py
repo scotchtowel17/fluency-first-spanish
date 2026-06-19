@@ -99,9 +99,8 @@ def predicted_success(
 
 
 def _last_served_difficulty(learner: LearnerModelState, items: Dict[str, Item]) -> Optional[float]:
-    # Best-effort: not persisted on the learner contract, so the policy is
-    # stateless here. Returns None -> no cap applied. (Hook for future state.)
-    return None
+    # Persisted on the learner by update_after_attempt; enables the DDA step-cap.
+    return getattr(learner, "last_served_difficulty", None)
 
 
 class SequencingPolicy:
@@ -178,12 +177,21 @@ class SequencingPolicy:
 
         last_diff = _last_served_difficulty(learner, items)
 
-        scored = []  # (kc_sort_key, success_dist, item_id, item, kc_id, pred, capped)
+        scored = []  # (capped, kc_key, dist, receptive, item_id, item, kc_id, pred)
         for kc_id in fringe:
-            pool = _servable_items_for_kc(kc_id, curriculum, items)
+            st = learner.bkt.get(kc_id)
+            # Productive-direction DEFAULT (methodology 2.3): once a KC has been seen,
+            # only productive items are eligible. Receptive is allowed solely as the
+            # first-exposure scaffold (2.2), and as a last-resort fallback if no
+            # productive item exists for the KC.
+            first_exposure = st is None or st.opportunities == 0
+            if first_exposure:
+                pool = _servable_items_for_kc(kc_id, curriculum, items)
+            else:
+                pool = (_servable_productive_items_for_kc(kc_id, curriculum, items)
+                        or _servable_items_for_kc(kc_id, curriculum, items))
             if not pool:
                 continue
-            st = learner.bkt.get(kc_id)
             p_mastery = st.p_mastery if st is not None else (
                 curriculum.kcs[kc_id].default_bkt.p_init if kc_id in curriculum.kcs else 0.15
             )
@@ -200,13 +208,14 @@ class SequencingPolicy:
                     last_diff is not None
                     and abs(item.elo_difficulty - last_diff) > self.difficulty_step_cap
                 )
-                scored.append((capped, kc_key, dist, item.id, item, kc_id, pred))
+                receptive = item.direction == Direction.RECEPTIVE  # break ties toward productive
+                scored.append((capped, kc_key, dist, receptive, item.id, item, kc_id, pred))
         if not scored:
             return None
-        # Order: prefer not-capped, then gentle-slope KC, then success near target,
-        # then item id (determinism).
-        scored.sort(key=lambda t: (t[0], t[1], t[2], t[3]))
-        _, _, _, _, item, kc_id, pred = scored[0]
+        # Order: prefer not-capped, gentle-slope KC, success near target, productive
+        # over receptive on ties, then item id (determinism).
+        scored.sort(key=lambda t: (t[0], t[1], t[2], t[3], t[4]))
+        item, kc_id, pred = scored[0][5], scored[0][6], scored[0][7]
         return Decision(
             item_id=item.id,
             kind="new",
@@ -308,17 +317,23 @@ def update_after_attempt(
     n = learner.elo.n_updates
     k_a = elo_mod.uncertainty_k(elo_mod.DEFAULT_K_ABILITY, n)
     k_i = elo_mod.uncertainty_k(elo_mod.DEFAULT_K_ITEM, n)
+    prev_ability = learner.elo.ability  # seed per-skill from the PRE-update global ability
     new_ability, new_difficulty = elo_mod.update_pair(
-        learner.elo.ability, item.elo_difficulty, score, k_ability=k_a, k_item=k_i
+        prev_ability, item.elo_difficulty, score, k_ability=k_a, k_item=k_i
     )
     learner.elo.ability = new_ability
-    learner.elo.ability_by_skill[item.skill] = (
-        learner.elo.ability_by_skill.get(item.skill, learner.elo.ability) + k_a * (score - elo_mod.expected_score(
-            learner.elo.ability_by_skill.get(item.skill, new_ability), item.elo_difficulty))
-    )
+    # per-skill refinement uses its OWN observation count for K, and seeds a
+    # first-seen skill from the pre-update global ability with a single step.
+    n_skill = learner.elo.n_updates_by_skill.get(item.skill, 0)
+    k_a_skill = elo_mod.uncertainty_k(elo_mod.DEFAULT_K_ABILITY, n_skill)
+    skill_ability = learner.elo.ability_by_skill.get(item.skill, prev_ability)
+    learner.elo.ability_by_skill[item.skill] = skill_ability + k_a_skill * (
+        score - elo_mod.expected_score(skill_ability, item.elo_difficulty))
+    learner.elo.n_updates_by_skill[item.skill] = n_skill + 1
     learner.elo.n_updates = n + 1
     # difficulty update is reflected back on the item object (engine owns difficulty)
     item.elo_difficulty = new_difficulty
+    learner.last_served_difficulty = new_difficulty  # for the DDA step-cap
 
     # ---- rolling windows / triangulation ---- #
     learner.rolling_accuracy.push(1.0 if correct else 0.0)

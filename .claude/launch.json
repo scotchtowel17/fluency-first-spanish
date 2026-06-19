@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "fluency-spanish",
+      "runtimeExecutable": "/Users/whitworthfamily/Desktop/fluency-first-spanish/.venv/bin/python",
+      "runtimeArgs": ["-m", "uvicorn", "--app-dir", "/Users/whitworthfamily/Desktop/fluency-first-spanish", "app.api.main:app", "--host", "127.0.0.1", "--port", "8000"],
+      "port": 8000
+    }
+  ]
+}

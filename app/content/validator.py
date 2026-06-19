@@ -75,17 +75,21 @@ def _hallucination_markers_in(text: str) -> List[str]:
     return [m for m in _HALLUCINATION_MARKERS if m in low]
 
 
-def _out_of_band_tokens(text: str, max_rank: int) -> List[str]:
-    """Tokens whose lemma is known to the corpus but ranks beyond `max_rank`.
+def _out_of_band_tokens(text: str, allowed: Set[str], max_rank: int) -> List[str]:
+    """Tokens that are NOT within the frequency allowlist for this band (7.3).
 
-    Tokens not in the corpus at all are handled separately (coverage + script
-    checks); here we specifically flag in-corpus-but-too-rare lemmas (7.3).
+    Flags both (a) in-corpus lemmas ranked beyond `max_rank` AND (b) off-corpus
+    tokens (rank None) that are neither allowlisted nor in the learner's known set.
+    Treating off-corpus tokens as out-of-band closes the bypass where a short
+    hallucinated non-word kept coverage above threshold yet was served anyway.
     """
     oob: List[str] = []
     for tok in tokenize(text):
         lemma = lemmatize(tok)
+        if lemma in allowed:
+            continue
         rank = RANK.get(lemma)
-        if rank is not None and rank > max_rank:
+        if rank is None or rank > max_rank:
             oob.append(tok)
     return oob
 
@@ -107,8 +111,8 @@ def validate_text(
     if markers:
         reasons.append("hallucination_markers:" + ",".join(markers))
 
-    # Rule 2: in-band rank ceiling.
-    rank_oob = _out_of_band_tokens(text, max_rank)
+    # Rule 2: frequency-allowlist ceiling (in-corpus-too-rare AND off-corpus).
+    rank_oob = _out_of_band_tokens(text, allowed, max_rank)
     if rank_oob:
         reasons.append("out_of_band_rank")
 

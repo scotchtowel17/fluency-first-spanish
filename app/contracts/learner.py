@@ -48,6 +48,7 @@ class EloState(BaseModel):
     ability: float = Field(0.0, description="learner ability theta (logits)")
     ability_by_skill: Dict[Skill, float] = Field(default_factory=dict)
     n_updates: int = 0
+    n_updates_by_skill: Dict[Skill, int] = Field(default_factory=dict, description="per-skill obs count (per-skill K)")
 
 
 class FluencyMetrics(BaseModel):
@@ -124,6 +125,9 @@ class LearnerModelState(BaseModel):
     # triangulated signals (0.5): tracked separately so no single proxy gates progress
     input_minutes: float = 0.0
     learning_minutes: float = 0.0  # toward FSI roadmap hours (3.1)
+    last_served_difficulty: Optional[float] = None  # for DDA step-cap (adaptive-layer B)
+    fluency_accuracy_pairs: List[List[float]] = Field(
+        default_factory=list, description="[(articulation_rate, accuracy_snapshot)] on one timeline (divergence guard, 0.5)")
     rolling_accuracy: RollingWindow = Field(default_factory=lambda: RollingWindow(maxlen=30))
     rolling_comprehension: RollingWindow = Field(default_factory=lambda: RollingWindow(maxlen=20))
     new_material_success: RollingWindow = Field(default_factory=lambda: RollingWindow(maxlen=20))

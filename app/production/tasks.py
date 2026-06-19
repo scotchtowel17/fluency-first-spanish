@@ -121,7 +121,8 @@ def score_production(
       - communication_score: float in [0,1] — message success, NOT nativeness.
         If ``expected_keywords`` is given, it is the fraction of those content
         keywords present in the transcript (did the intended meaning get across?).
-        With no keywords, any non-empty utterance scores 1.0 (message attempted).
+        With no keywords there is no positive evidence, so the score is 0.0 (a
+        can-do is credited only on real evidence; never auto-passed).
       - focused_form: str | None — the single form to focus corrective feedback
         on (the unit target). Surfaced only when a target_form was supplied AND
         the learner actually produced relevant output; never more than ONE.
@@ -145,8 +146,11 @@ def score_production(
                 hits += 1
         communication_score = hits / len(expected_keywords)
     else:
-        # No content checklist: message was attempted and is non-empty.
-        communication_score = 1.0
+        # No content checklist => no positive evidence the message got across.
+        # Do NOT auto-pass: a can-do must be marked achieved only on real evidence
+        # (the dashboard presents can-dos as MEASURED, not self-reported). 0.0 here
+        # yields met_task=False so nothing is credited without a keyword check.
+        communication_score = 0.0
 
     # At most ONE focused form: the unit target. We surface it (for downstream
     # CF) regardless of whether it was used correctly — the CF policy decides

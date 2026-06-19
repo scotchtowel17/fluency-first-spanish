@@ -213,11 +213,13 @@ def lemmatize(token: str) -> str:
         return _SURFACE_TO_LEMMA[t]
     if t in RANK:
         return t
-    # light heuristic: try stripping common verb/plural endings to hit a known lemma
+    # Light heuristic: strip common verb/plural endings to hit a known lemma.
+    # Guards against false positives that inflate coverage (e.g. "mas"->"mar"):
+    #  - drop the broad single-letter strips ("o"/"a"/"s") entirely;
+    #  - require a stem of >= 3 chars before accepting a candidate.
     for suffix, repl in (("amos", "ar"), ("emos", "er"), ("imos", "ir"),
-                          ("an", "ar"), ("en", "er"), ("as", "ar"), ("es", ""),
-                          ("o", "ar"), ("a", "ar"), ("s", "")):
-        if t.endswith(suffix):
+                          ("an", "ar"), ("en", "er"), ("as", "ar"), ("es", "")):
+        if t.endswith(suffix) and len(t) - len(suffix) >= 3:
             cand = t[: -len(suffix)] + repl
             if cand in RANK:
                 return cand

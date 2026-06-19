@@ -110,7 +110,7 @@ def run_simulation(n_learners: int = 5, n_steps: int = 400, seed: int = 0) -> Di
       - prereq_violation: bool (True if any KC mastered before all prereqs mastered)
       - mastered_monotonic: bool (mastered count never decreased, per learner)
     """
-    curriculum, items = build_curriculum()
+    curriculum, base_items = build_curriculum()
     policy = SequencingPolicy()
 
     rolling_new_per_step: List[List[float]] = [[] for _ in range(n_steps)]
@@ -120,6 +120,9 @@ def run_simulation(n_learners: int = 5, n_steps: int = 400, seed: int = 0) -> Di
     mastered_monotonic = True
 
     for li in range(n_learners):
+        # per-learner item copy: the engine mutates item.elo_difficulty in place,
+        # so a shared bank would leak one learner's difficulty estimates into the next.
+        items = {iid: it.model_copy(deep=True) for iid, it in base_items.items()}
         rng = random.Random(seed * 1000 + li)
         synth = SyntheticLearner(curriculum, rng, learner_id=f"sim_{li}")
         learner = LearnerModelState(

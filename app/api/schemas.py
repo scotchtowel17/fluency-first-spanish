@@ -8,16 +8,16 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 # ---- onboarding (0.4) ----
 class OnboardingRequest(BaseModel):
-    dialect: str = "latam_general"
-    formality: str = "both"
-    domains: List[str] = ["general"]
-    ideal_l2_self: str = ""
-    production_onset: str = "early"
+    dialect: str = Field("latam_general", max_length=40)
+    formality: str = Field("both", max_length=20)
+    domains: List[str] = Field(default=["general"], max_length=12)
+    ideal_l2_self: str = Field("", max_length=1000)
+    production_onset: str = Field("early", max_length=20)
 
 
 class OnboardingResponse(BaseModel):
@@ -63,8 +63,8 @@ class PlacementNextResponse(BaseModel):
 
 
 class PlacementRespondRequest(BaseModel):
-    item_id: str
-    response: str = ""
+    item_id: str = Field(..., max_length=128)
+    response: str = Field("", max_length=2000)
 
 
 # ---- session / practice ----
@@ -78,10 +78,10 @@ class SessionNextResponse(BaseModel):
 
 
 class AttemptRequest(BaseModel):
-    item_id: str
-    response: str = ""
-    latency_ms: Optional[int] = None
-    planning_time_used_s: float = 0.0
+    item_id: str = Field(..., max_length=128)
+    response: str = Field("", max_length=2000)
+    latency_ms: Optional[int] = Field(None, ge=0, le=86_400_000)
+    planning_time_used_s: float = Field(0.0, ge=0, le=86_400)
 
 
 class FeedbackView(BaseModel):
@@ -134,8 +134,8 @@ class ProductionStartResponse(BaseModel):
 
 
 class ProductionSubmitRequest(BaseModel):
-    item_id: str
-    transcript: str = ""
+    item_id: str = Field(..., max_length=128)
+    transcript: str = Field("", max_length=4000)
 
 
 class FluencyView(BaseModel):
@@ -154,8 +154,8 @@ class ProductionSubmitResponse(BaseModel):
 
 
 class ReproduceRequest(BaseModel):
-    text: str = ""
-    target_form: Optional[str] = None
+    text: str = Field("", max_length=2000)
+    target_form: Optional[str] = Field(None, max_length=200)
 
 
 class ReproduceResponse(BaseModel):
