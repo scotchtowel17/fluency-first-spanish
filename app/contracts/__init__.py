@@ -45,6 +45,18 @@ from .enums import (
     Rating,
     Skill,
 )
+from .audio import (
+    Alignment,
+    AnnotationDTO,
+    AudioArtifact,
+    AudioEncoding,
+    ContrastOutcome,
+    ProsodySummary,
+    PronunciationResult,
+    SpeechAnalysis,
+    VADSegment,
+    WordAlign,
+)
 from .events import Attempt, Event, EventLog
 from .fsrs import (
     FSRS5_DEFAULT_WEIGHTS,
@@ -90,6 +102,10 @@ __all__ = [
     "Cue", "Item",
     # fsrs
     "FSRSCard", "FSRSParameters", "FSRS5_DEFAULT_WEIGHTS", "FSRS_DECAY", "FSRS_FACTOR",
+    # audio / speech layer
+    "AudioEncoding", "AudioArtifact", "VADSegment", "WordAlign", "Alignment",
+    "AnnotationDTO", "ProsodySummary", "ContrastOutcome", "PronunciationResult",
+    "SpeechAnalysis",
     # events
     "Attempt", "Event", "EventLog",
     # learner

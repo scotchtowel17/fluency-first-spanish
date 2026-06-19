@@ -191,3 +191,11 @@ class EventType(str, Enum):
     REPRODUCTION = "reproduction"  # modified-output loop closed (4.5)
     CONTENT_REJECTED = "content_rejected"  # validator blocked out-of-band LLM content
     MEASUREMENT = "measurement"  # EI / C-test re-measurement (0.3)
+    # --- speech layer ---
+    CONSENT_GIVEN = "consent_given"  # voice-recording consent (privacy)
+    RECORDING_CAPTURED = "recording_captured"  # learner audio captured
+    SPEECH_ANALYZED = "speech_analyzed"  # pipeline produced fluency/pronunciation
+    RERECORD = "rerecord"  # modified-output loop: re-recorded after feedback
+    AUDIO_DISCARDED = "audio_discarded"  # raw audio dropped, features retained (privacy default)
+    FEEDBACK_DEGRADED = "feedback_degraded"  # low ASR confidence -> encouragement + re-record
+    PHONEME_GATE_BLOCKED = "phoneme_gate_blocked"  # phoneme scores withheld pending benchmark gate
