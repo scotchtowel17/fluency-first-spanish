@@ -309,7 +309,12 @@ function loadSpeech() {
     $("#rec-status").textContent = "Recorder module not loaded (needs a browser with mic support).";
   }
   $("#consent-btn").onclick = async () => {
-    await api("POST", `/api/speech/${state.learnerId}/consent`, { consented: true });
+    if (!$("#consent-box").checked) { alert("Please check the consent box to continue."); return; }
+    await api("POST", `/api/speech/${state.learnerId}/consent`, {
+      consented: true,
+      is_minor: $("#minor-box").checked,
+      allow_training: $("#allow-training-box") ? $("#allow-training-box").checked : false,
+    });
     $("#speech-consent").classList.add("hidden");
     $("#speech-stage").classList.remove("hidden");
     setupRecordButton();
@@ -377,10 +382,12 @@ function renderSpeechFeedback(out) {
   }
   if (out.debrief && out.debrief.cf_type !== "none") {
     html += `<p><b>One focused tip (${out.debrief.cf_type}, after-task):</b> ${escapeHtml(out.debrief.message)}</p>`;
-    html += `<div id="rerecord-mount"></div>`;
   } else if (!out.degraded) {
     html += `<p class="correct-mark">Clear and natural — nice.</p>`;
   }
+  // a re-record control is offered whenever the server returns a token (incl. the
+  // degraded path, where the learner should simply try again).
+  if (out.rerecord_token) html += `<div id="rerecord-mount"></div>`;
   fb.innerHTML = html;
   // visuals (from the recorder module)
   try {
@@ -388,7 +395,7 @@ function renderSpeechFeedback(out) {
     window.Speech.renderPitchContour($("#pitch-svg"), p.contour_times_s, p.contour_f0_hz);
     window.Speech.renderStressMarks($("#pitch-svg"), p.stress_mark_times_s, (p.contour_times_s.slice(-1)[0] || 1));
   } catch (e) { /* visuals optional */ }
-  if (out.debrief && out.rerecord_token) {
+  if (out.rerecord_token) {
     speechState.lastToken = out.rerecord_token;
     window.Speech.mountRerecordButton($("#rerecord-mount"), () => {
       // close the modified-output loop: next Record→Stop posts to /rerecord and compares.

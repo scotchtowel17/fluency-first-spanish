@@ -85,6 +85,11 @@ from app.speech_adapter import analyze_recording, to_fluency_metrics
 from app.engine import rating_from_outcome as _fsrs_rating
 from app.engine import review as _fsrs_review
 from app.engine import update_bkt as _update_bkt
+# speech.privacy is GPL-FREE (imports only app.contracts + pydantic; no parselmouth),
+# so the app may use the audited retention gate rather than reimplementing it inline.
+from speech.privacy import ConsentRecord as _ConsentRecord
+from speech.privacy import RetentionPolicy as _RetentionPolicy
+from speech.privacy import should_store_audio as _should_store_audio
 
 # Curriculum + canonical item bank are shared, read-only references.
 CURRICULUM, _ITEMS = build_curriculum()
@@ -95,6 +100,9 @@ _SPEECH_CONF_FLOOR = 0.6   # confidence floor to update a phonological KC (gated
 _PHONEME_ENABLED = False    # user-facing phoneme scores OFF (feature flag + benchmark gate, Stage 2)
 _PHONEME_GATE = {"phoneme_pcc_min": 0.6, "utterance_pcc_min": 0.7, "max_dialect_fp": 0.02}
 _HIST_CAP = 200
+# Stage-1 retention policy: store_raw_audio=False => no biometric audio is ever
+# retained (no managed encrypted store yet). should_store_audio is fail-closed.
+_RETENTION = _RetentionPolicy(store_raw_audio=False, retention_days=0)
 
 # Per-can-do unit focus form (the single form the debrief prompts on) + message keywords.
 _CANDO_TARGET_FORM = {
@@ -585,11 +593,14 @@ def _decode_wav(wav_base64: str) -> str:
 @_synchronized
 def speech_consent(learner_id: str, req) -> dict:
     sess = STORE.get(learner_id)
-    sess.consent = {"consented": bool(req.consented), "allow_training": bool(req.allow_training),
-                    "is_minor": bool(req.is_minor)}
+    is_minor = bool(req.is_minor)
+    # Minors can never opt into retention/training of biometric audio (COPPA/GDPR-K).
+    allow_training = bool(req.allow_training) and not is_minor
+    sess.consent = {"consented": bool(req.consented), "allow_training": allow_training, "is_minor": is_minor}
     sess.log.append(Event(type=EventType.CONSENT_GIVEN, learner_id=learner_id, timestamp=_now(),
-                          payload={"consented": sess.consent["consented"], "is_minor": sess.consent["is_minor"]}))
-    return {"ok": True, "consented": sess.consent["consented"]}
+                          payload={"consented": sess.consent["consented"],
+                                   "allow_training": allow_training, "is_minor": is_minor}))
+    return {"ok": True, "consented": sess.consent["consented"], "allow_training": allow_training}
 
 
 def _target_text_for(sess: "LearnerSession", req) -> Optional[str]:
@@ -625,8 +636,12 @@ def _speech_error(analysis) -> Tuple[Optional[dict], str]:
         return ({"category": "pronunciation", "error_type": "prosody", "is_target_form": False,
                  "target_form": None, "correction": None, "acceptable": False, "dialectal": False,
                  "impairs_intelligibility": True, "rule_id": None, "description": "flat intonation"}, msg)
+    # Segmental contrast feedback requires real phoneme-level evidence (the open
+    # scorer is gated off in Stage 1), so it only fires behind _PHONEME_ENABLED.
+    # Until then, prosody (a real F0 measurement) is the only segmental-grade signal
+    # surfaced — which is the intended prosody-first behaviour (resolves SPEECH-4).
     pron = analysis.pronunciation
-    if pron:
+    if _PHONEME_ENABLED and pron:
         cands = [c for c in pron.contrast_outcomes
                  if c.score < 0.6 and not c.dialect_variant_accepted and c.confidence >= _SPEECH_CONF_FLOOR]
         cands.sort(key=lambda c: (c.functional_load != "high", c.score))
@@ -650,19 +665,26 @@ def speech_record(learner_id: str, req) -> S.SpeechFeedbackResponse:
     now = _now()
     wav_path = _decode_wav(req.wav_base64)
     target_text = _target_text_for(sess, req)
-    store_audio = bool(sess.consent.get("allow_training")) and not sess.consent.get("is_minor")
+    # Audited retention decision (NOT reimplemented inline): fail-closed in Stage 1
+    # because _RETENTION.store_raw_audio is False (no managed encrypted store exists).
+    consent_rec = _ConsentRecord(
+        learner_id=learner_id, consented=bool(sess.consent.get("consented")),
+        allow_training=bool(sess.consent.get("allow_training")), is_minor=bool(sess.consent.get("is_minor")))
+    would_store = _should_store_audio(_RETENTION, consent_rec)  # always False in Stage 1
     try:
         analysis = analyze_recording(wav_path, target_text=target_text, dialect=req.dialect,
                                      enable_phoneme=_PHONEME_ENABLED)
     finally:
-        # privacy default: process then DISCARD raw audio (features-not-audio)
-        if not store_audio and os.path.exists(wav_path):
+        # Privacy: ALWAYS discard the raw WAV here (features-not-audio). Until a managed,
+        # encrypted, learner-keyed store bounded by RetentionPolicy.retention_days exists,
+        # `would_store` is False and no biometric audio is ever left on disk (resolves
+        # VP-1/SEC-001). The unlink is unconditional regardless of `would_store`.
+        if os.path.exists(wav_path):
             os.unlink(wav_path)
             sess.log.append(Event(type=EventType.AUDIO_DISCARDED, learner_id=learner_id, timestamp=now,
-                                  payload={"reason": "features-not-audio default"}))
-    analysis.artifact.raw_discarded = not store_audio
-    if not store_audio:
-        analysis.artifact.path = None
+                                  payload={"reason": "features-not-audio default", "would_store": would_store}))
+    analysis.artifact.raw_discarded = True
+    analysis.artifact.path = None
 
     sess.log.append(Event(type=EventType.RECORDING_CAPTURED, learner_id=learner_id, timestamp=now,
                           payload={"duration_s": analysis.artifact.duration_s}))
@@ -682,11 +704,25 @@ def speech_record(learner_id: str, req) -> S.SpeechFeedbackResponse:
         "utterance_score": analysis.pronunciation.utterance_score if analysis.pronunciation else None,
         "reliable": analysis.reliable}))
     events.append("speech_analyzed")
+    # MEASUREMENT event so the Goodhart/eval harness can replay real-audio fluency as a
+    # delayed-gain signal (mirrors production_submit; SPEECH-NO-MEASUREMENT-EVENT).
+    if analysis.reliable:
+        sess.log.append(Event(type=EventType.MEASUREMENT, learner_id=learner_id, timestamp=now, payload={
+            "ei": acc_now, "c_test": sess.model.rolling_comprehension.mean() or 0.0,
+            "fluency": fm.articulation_rate, "source": "speech"}))
 
+    # Phonological-contrast KC mastery is updated ONLY when there is real phoneme-level
+    # evidence — i.e. behind the same benchmark gate as user-facing phoneme scores
+    # (_PHONEME_ENABLED). In Stage 1 the open phoneme scorer is gated off, so the
+    # contrast scores are intelligibility placeholders (always high) with no miss
+    # possible; advancing BKT mastery from them would manufacture mastery without
+    # evidence. We therefore surface the contrast outcomes for feedback/display but do
+    # NOT write KC mastery until Stage 2 (resolves SPEECH-KC-ALWAYS-CORRECT / SPEECH-1).
     kc_updates: List[str] = []
-    if analysis.reliable and analysis.pronunciation:
+    if _PHONEME_ENABLED and analysis.reliable and analysis.pronunciation:
         for co in analysis.pronunciation.contrast_outcomes:
-            if co.kc_id in CURRICULUM.kcs and co.confidence >= _SPEECH_CONF_FLOOR:
+            if co.kc_id in CURRICULUM.kcs and co.confidence >= _SPEECH_CONF_FLOOR \
+                    and not co.dialect_variant_accepted:
                 ev = _update_phon_kc(sess, co.kc_id, co.score >= 0.6, now)
                 kc_updates.append(co.kc_id)
                 if ev is not None:
@@ -741,13 +777,21 @@ def speech_rerecord(learner_id: str, req) -> S.SpeechRerecordResponse:
     finally:
         if os.path.exists(wav_path):
             os.unlink(wav_path)
+            sess.log.append(Event(type=EventType.AUDIO_DISCARDED, learner_id=learner_id, timestamp=now,
+                                  payload={"reason": "features-not-audio default", "phase": "rerecord"}))
     fm = to_fluency_metrics(analysis)
     sess.model.fluency = update_running_fluency(sess.model.fluency, fm)
     a_before, a_after = prior["articulation_rate"], fm.articulation_rate
     m_before, m_after = prior["mid_clause_pause_ratio"], fm.mid_clause_pause_ratio
-    improved = (a_after >= a_before - 1e-6) or (m_after <= m_before + 1e-6)
+    # Require a GENUINE net gain on at least one dimension (meaningful epsilon), not
+    # mere non-regression (resolves SPEECH-RERECORD-IMPROVED-OR).
+    _RATE_EPS, _PAUSE_EPS = 0.10, 0.03
+    improved = (a_after >= a_before + _RATE_EPS) or (m_after <= m_before - _PAUSE_EPS)
     sess.log.append(Event(type=EventType.RERECORD, learner_id=learner_id, timestamp=now, payload={
         "articulation_rate_before": a_before, "articulation_rate_after": a_after, "improved": improved}))
+    # Invalidate the token so it cannot be replayed to re-mutate state
+    # (resolves SPEECH-RERECORD-TOKEN-REPLAY).
+    sess.speech_prior = None
     return S.SpeechRerecordResponse(
         closed=True, improved=improved,
         message="Nice — that flowed better." if improved else "Keep practicing that one; try again when ready.",

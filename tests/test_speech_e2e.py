@@ -105,3 +105,54 @@ def test_speech_invalid_audio_400():
     client.post(f"/api/speech/{lid}/consent", json={"consented": True})
     r = client.post(f"/api/speech/{lid}/record", json={"wav_base64": "not-valid-base64!!!"})
     assert r.status_code == 400
+
+
+# ---- review-fix regression tests ----
+
+def test_minor_cannot_opt_into_training():
+    lid = _learner()
+    out = client.post(f"/api/speech/{lid}/consent",
+                      json={"consented": True, "is_minor": True, "allow_training": True}).json()
+    assert out["allow_training"] is False  # minors never opt into retention/training (COPPA/GDPR-K)
+
+
+def test_raw_audio_discarded_even_with_training_optin():
+    # VP-1: the temp WAV must be unlinked + AUDIO_DISCARDED logged even on the opt-in path
+    lid = _learner()
+    client.post(f"/api/speech/{lid}/consent", json={"consented": True, "allow_training": True})
+    client.post(f"/api/speech/{lid}/record", json={
+        "wav_base64": _b64(F.fluent_fixture), "target_text": "hola me llamo ana"})
+    from app.api import session as s
+    assert "audio_discarded" in [e.type.value for e in s.STORE.get(lid).log.events]
+
+
+def test_speech_emits_measurement_event_for_harness():
+    lid = _learner()
+    client.post(f"/api/speech/{lid}/consent", json={"consented": True})
+    client.post(f"/api/speech/{lid}/record", json={
+        "wav_base64": _b64(F.fluent_fixture), "target_text": "hola me llamo ana"})
+    from app.api import session as s
+    from app.contracts import EventType
+    meas = s.STORE.get(lid).log.of_type(EventType.MEASUREMENT)
+    assert any(e.payload.get("source") == "speech" for e in meas)
+
+
+def test_phon_kc_not_advanced_without_phoneme_evidence():
+    # SPEECH-KC-ALWAYS-CORRECT: no phon-KC mastery is written from placeholder scores
+    lid = _learner()
+    client.post(f"/api/speech/{lid}/consent", json={"consented": True})
+    out = client.post(f"/api/speech/{lid}/record", json={
+        "wav_base64": _b64(F.fluent_fixture), "target_text": "hola me llamo ana"}).json()
+    assert out["kc_updates"] == []  # gated off until the Stage-2 phoneme benchmark
+
+
+def test_rerecord_token_is_single_use():
+    lid = _learner()
+    client.post(f"/api/speech/{lid}/consent", json={"consented": True})
+    out = client.post(f"/api/speech/{lid}/record", json={
+        "wav_base64": _b64(F.fluent_fixture), "target_text": "hola me llamo ana"}).json()
+    tok = out["rerecord_token"]
+    body = {"wav_base64": _b64(F.single_run_fixture), "rerecord_token": tok, "target_text": "hola me llamo ana"}
+    assert client.post(f"/api/speech/{lid}/rerecord", json=body).status_code == 200
+    # replay with the same token must fail (no re-mutation)
+    assert client.post(f"/api/speech/{lid}/rerecord", json=body).status_code == 404
