@@ -657,86 +657,80 @@ def _speech_error(analysis) -> Tuple[Optional[dict], str]:
     return (None, "Clear and natural — your message came across well.")
 
 
-@_synchronized
 def speech_record(learner_id: str, req) -> S.SpeechFeedbackResponse:
+    # NOT @_synchronized: the slow (~500ms) subprocess analysis runs LOCK-FREE so it
+    # cannot stall every other session op; only the sub-millisecond state mutation is
+    # serialized under _STORE_LOCK.
     sess = STORE.get(learner_id)
     if not (sess.consent and sess.consent.get("consented")):
         raise ConsentRequired("voice-recording consent required before analysis")
     now = _now()
     wav_path = _decode_wav(req.wav_base64)
     target_text = _target_text_for(sess, req)
-    # Audited retention decision (NOT reimplemented inline): fail-closed in Stage 1
-    # because _RETENTION.store_raw_audio is False (no managed encrypted store exists).
+    # Audited retention decision (fail-closed in Stage 1: no managed store exists).
     consent_rec = _ConsentRecord(
         learner_id=learner_id, consented=bool(sess.consent.get("consented")),
         allow_training=bool(sess.consent.get("allow_training")), is_minor=bool(sess.consent.get("is_minor")))
     would_store = _should_store_audio(_RETENTION, consent_rec)  # always False in Stage 1
+    # ---- slow work, LOCK-FREE: subprocess analysis + raw-audio discard ----
     try:
         analysis = analyze_recording(wav_path, target_text=target_text, dialect=req.dialect,
                                      enable_phoneme=_PHONEME_ENABLED)
     finally:
-        # Privacy: ALWAYS discard the raw WAV here (features-not-audio). Until a managed,
-        # encrypted, learner-keyed store bounded by RetentionPolicy.retention_days exists,
-        # `would_store` is False and no biometric audio is ever left on disk (resolves
-        # VP-1/SEC-001). The unlink is unconditional regardless of `would_store`.
         if os.path.exists(wav_path):
-            os.unlink(wav_path)
-            sess.log.append(Event(type=EventType.AUDIO_DISCARDED, learner_id=learner_id, timestamp=now,
-                                  payload={"reason": "features-not-audio default", "would_store": would_store}))
+            os.unlink(wav_path)  # ALWAYS discard the raw WAV (features-not-audio; VP-1/SEC-001)
     analysis.artifact.raw_discarded = True
     analysis.artifact.path = None
+    fm = to_fluency_metrics(analysis)  # pure
+    error, grounded = _speech_error(analysis) if analysis.reliable else (None, "")  # pure
 
-    sess.log.append(Event(type=EventType.RECORDING_CAPTURED, learner_id=learner_id, timestamp=now,
-                          payload={"duration_s": analysis.artifact.duration_s}))
-    events: List[str] = ["recording_captured"]
+    # ---- state mutation, UNDER LOCK (sub-millisecond) ----
+    with _STORE_LOCK:
+        sess.log.append(Event(type=EventType.AUDIO_DISCARDED, learner_id=learner_id, timestamp=now,
+                              payload={"reason": "features-not-audio default", "would_store": would_store}))
+        sess.log.append(Event(type=EventType.RECORDING_CAPTURED, learner_id=learner_id, timestamp=now,
+                              payload={"duration_s": analysis.artifact.duration_s}))
+        events: List[str] = ["recording_captured"]
 
-    fm = to_fluency_metrics(analysis)
-    sess.model.fluency = update_running_fluency(sess.model.fluency, fm)
-    acc_now = sess.model.rolling_accuracy.mean() or 0.0
-    sess.model.articulation_rate_history.append(fm.articulation_rate)
-    sess.model.fluency_accuracy_pairs.append([fm.articulation_rate, acc_now])
-    if len(sess.model.articulation_rate_history) > _HIST_CAP:
-        sess.model.articulation_rate_history = sess.model.articulation_rate_history[-_HIST_CAP:]
-        sess.model.fluency_accuracy_pairs = sess.model.fluency_accuracy_pairs[-_HIST_CAP:]
-    sess.model.learning_minutes += max(0.2, analysis.artifact.duration_s / 60.0)
-    sess.log.append(Event(type=EventType.SPEECH_ANALYZED, learner_id=learner_id, timestamp=now, payload={
-        "articulation_rate": fm.articulation_rate, "mid_clause_pause_ratio": fm.mid_clause_pause_ratio,
-        "utterance_score": analysis.pronunciation.utterance_score if analysis.pronunciation else None,
-        "reliable": analysis.reliable}))
-    events.append("speech_analyzed")
-    # MEASUREMENT event so the Goodhart/eval harness can replay real-audio fluency as a
-    # delayed-gain signal (mirrors production_submit; SPEECH-NO-MEASUREMENT-EVENT).
-    if analysis.reliable:
-        sess.log.append(Event(type=EventType.MEASUREMENT, learner_id=learner_id, timestamp=now, payload={
-            "ei": acc_now, "c_test": sess.model.rolling_comprehension.mean() or 0.0,
-            "fluency": fm.articulation_rate, "source": "speech"}))
+        sess.model.fluency = update_running_fluency(sess.model.fluency, fm)
+        acc_now = sess.model.rolling_accuracy.mean() or 0.0
+        sess.model.articulation_rate_history.append(fm.articulation_rate)
+        sess.model.fluency_accuracy_pairs.append([fm.articulation_rate, acc_now])
+        if len(sess.model.articulation_rate_history) > _HIST_CAP:
+            sess.model.articulation_rate_history = sess.model.articulation_rate_history[-_HIST_CAP:]
+            sess.model.fluency_accuracy_pairs = sess.model.fluency_accuracy_pairs[-_HIST_CAP:]
+        sess.model.learning_minutes += max(0.2, analysis.artifact.duration_s / 60.0)
+        sess.log.append(Event(type=EventType.SPEECH_ANALYZED, learner_id=learner_id, timestamp=now, payload={
+            "articulation_rate": fm.articulation_rate, "mid_clause_pause_ratio": fm.mid_clause_pause_ratio,
+            "utterance_score": analysis.pronunciation.utterance_score if analysis.pronunciation else None,
+            "reliable": analysis.reliable}))
+        events.append("speech_analyzed")
+        if analysis.reliable:
+            # MEASUREMENT for the Goodhart/eval harness (SPEECH-NO-MEASUREMENT-EVENT).
+            sess.log.append(Event(type=EventType.MEASUREMENT, learner_id=learner_id, timestamp=now, payload={
+                "ei": acc_now, "c_test": sess.model.rolling_comprehension.mean() or 0.0,
+                "fluency": fm.articulation_rate, "source": "speech"}))
 
-    # Phonological-contrast KC mastery is updated ONLY when there is real phoneme-level
-    # evidence — i.e. behind the same benchmark gate as user-facing phoneme scores
-    # (_PHONEME_ENABLED). In Stage 1 the open phoneme scorer is gated off, so the
-    # contrast scores are intelligibility placeholders (always high) with no miss
-    # possible; advancing BKT mastery from them would manufacture mastery without
-    # evidence. We therefore surface the contrast outcomes for feedback/display but do
-    # NOT write KC mastery until Stage 2 (resolves SPEECH-KC-ALWAYS-CORRECT / SPEECH-1).
-    kc_updates: List[str] = []
-    if _PHONEME_ENABLED and analysis.reliable and analysis.pronunciation:
-        for co in analysis.pronunciation.contrast_outcomes:
-            if co.kc_id in CURRICULUM.kcs and co.confidence >= _SPEECH_CONF_FLOOR \
-                    and not co.dialect_variant_accepted:
-                ev = _update_phon_kc(sess, co.kc_id, co.score >= 0.6, now)
-                kc_updates.append(co.kc_id)
-                if ev is not None:
-                    sess.log.append(ev); events.append("mastery_advance")
+        # Phonological-contrast KC mastery is written ONLY with real phoneme evidence
+        # (behind _PHONEME_ENABLED). Stage-1 placeholder scores never advance mastery
+        # (resolves SPEECH-KC-ALWAYS-CORRECT / SPEECH-1).
+        kc_updates: List[str] = []
+        if _PHONEME_ENABLED and analysis.reliable and analysis.pronunciation:
+            for co in analysis.pronunciation.contrast_outcomes:
+                if co.kc_id in CURRICULUM.kcs and co.confidence >= _SPEECH_CONF_FLOOR \
+                        and not co.dialect_variant_accepted:
+                    ev = _update_phon_kc(sess, co.kc_id, co.score >= 0.6, now)
+                    kc_updates.append(co.kc_id)
+                    if ev is not None:
+                        sess.log.append(ev); events.append("mastery_advance")
 
-    debrief_view = None
-    degraded = not analysis.reliable
-    if degraded:
-        sess.log.append(Event(type=EventType.FEEDBACK_DEGRADED, learner_id=learner_id, timestamp=now,
-                              payload={"asr_confidence": analysis.asr_confidence, "notes": analysis.notes}))
-        events.append("feedback_degraded")
-    else:
-        error, grounded = _speech_error(analysis)
-        if error is not None:
+        debrief_view = None
+        degraded = not analysis.reliable
+        if degraded:
+            sess.log.append(Event(type=EventType.FEEDBACK_DEGRADED, learner_id=learner_id, timestamp=now,
+                                  payload={"asr_confidence": analysis.asr_confidence, "notes": analysis.notes}))
+            events.append("feedback_degraded")
+        elif error is not None:
             level = sess.model.placement.estimated_cefr if sess.model.placement else CEFRLevel.A1
             decision = decide_feedback(error, phase="free", unit_target_form=error.get("target_form"),
                                        is_slip=False, learner_level=level)
@@ -748,10 +742,10 @@ def speech_record(learner_id: str, req) -> S.SpeechFeedbackResponse:
                 sess.log.append(Event(type=EventType.CF_DELIVERED, learner_id=learner_id, timestamp=now,
                                       payload={"cf_type": decision.cf_type.value, "modality": "speech"}))
 
-    token = f"sp{len(sess.log.events)}"
-    sess.speech_prior = {"token": token, "target_text": target_text, "dialect": req.dialect,
-                         "articulation_rate": fm.articulation_rate,
-                         "mid_clause_pause_ratio": fm.mid_clause_pause_ratio}
+        token = f"sp{len(sess.log.events)}"
+        sess.speech_prior = {"token": token, "target_text": target_text, "dialect": req.dialect,
+                             "articulation_rate": fm.articulation_rate,
+                             "mid_clause_pause_ratio": fm.mid_clause_pause_ratio}
 
     return S.SpeechFeedbackResponse(
         reliable=analysis.reliable, degraded=degraded, transcript=analysis.transcript,
@@ -760,8 +754,8 @@ def speech_record(learner_id: str, req) -> S.SpeechFeedbackResponse:
         kc_updates=kc_updates, events=events, rerecord_token=token)
 
 
-@_synchronized
 def speech_rerecord(learner_id: str, req) -> S.SpeechRerecordResponse:
+    # NOT @_synchronized: subprocess analysis runs lock-free (see speech_record).
     sess = STORE.get(learner_id)
     prior = sess.speech_prior
     if not prior or prior.get("token") != req.rerecord_token:
@@ -777,21 +771,24 @@ def speech_rerecord(learner_id: str, req) -> S.SpeechRerecordResponse:
     finally:
         if os.path.exists(wav_path):
             os.unlink(wav_path)
-            sess.log.append(Event(type=EventType.AUDIO_DISCARDED, learner_id=learner_id, timestamp=now,
-                                  payload={"reason": "features-not-audio default", "phase": "rerecord"}))
     fm = to_fluency_metrics(analysis)
-    sess.model.fluency = update_running_fluency(sess.model.fluency, fm)
     a_before, a_after = prior["articulation_rate"], fm.articulation_rate
     m_before, m_after = prior["mid_clause_pause_ratio"], fm.mid_clause_pause_ratio
     # Require a GENUINE net gain on at least one dimension (meaningful epsilon), not
     # mere non-regression (resolves SPEECH-RERECORD-IMPROVED-OR).
     _RATE_EPS, _PAUSE_EPS = 0.10, 0.03
     improved = (a_after >= a_before + _RATE_EPS) or (m_after <= m_before - _PAUSE_EPS)
-    sess.log.append(Event(type=EventType.RERECORD, learner_id=learner_id, timestamp=now, payload={
-        "articulation_rate_before": a_before, "articulation_rate_after": a_after, "improved": improved}))
-    # Invalidate the token so it cannot be replayed to re-mutate state
-    # (resolves SPEECH-RERECORD-TOKEN-REPLAY).
-    sess.speech_prior = None
+    with _STORE_LOCK:
+        # Re-check the token under the lock (it may have been consumed concurrently).
+        if sess.speech_prior is None or sess.speech_prior.get("token") != req.rerecord_token:
+            raise KeyError("no matching recording to re-record against")
+        sess.log.append(Event(type=EventType.AUDIO_DISCARDED, learner_id=learner_id, timestamp=now,
+                              payload={"reason": "features-not-audio default", "phase": "rerecord"}))
+        sess.model.fluency = update_running_fluency(sess.model.fluency, fm)
+        sess.log.append(Event(type=EventType.RERECORD, learner_id=learner_id, timestamp=now, payload={
+            "articulation_rate_before": a_before, "articulation_rate_after": a_after, "improved": improved}))
+        # Invalidate the token so it cannot be replayed (SPEECH-RERECORD-TOKEN-REPLAY).
+        sess.speech_prior = None
     return S.SpeechRerecordResponse(
         closed=True, improved=improved,
         message="Nice — that flowed better." if improved else "Keep practicing that one; try again when ready.",

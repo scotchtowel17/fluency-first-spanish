@@ -178,6 +178,23 @@ A 20-agent find→verify review over safety, license, security, privacy, and cor
   parselmouth), subprocess args passed as a list (no shell injection), audio bounds + temp-file cleanup enforced.
 +5 regression tests lock the critical fixes. See `tests/test_speech_e2e.py`.
 
+## Speech-layer battle-testing (concurrency + fuzzing)
+
+A stress pass on the audio path ([tests/test_speech_stress.py](tests/test_speech_stress.py)) found and fixed a real
+concurrency defect and hardened robustness:
+- **Concurrency — global lock held during the subprocess (fixed).** `speech_record`/`speech_rerecord` were
+  `@_synchronized`, so the ~500ms GPL subprocess analysis held the global store lock, stalling *every* other session
+  op. Measured: a dashboard read during a speech analysis took **255ms**; 8 concurrent records took **2123ms**
+  (serialized). Fixed by running the subprocess analysis **lock-free** and holding `_STORE_LOCK` only for the
+  sub-millisecond state mutation. After: dashboard-during-analysis **2.1ms**, 8 concurrent records **850ms** (parallel,
+  CPU-bound). A deterministic regression test asserts (from a separate thread) the lock is not held during analysis.
+- **Edge-case fuzzing — degrade, never 500.** Corrupt/unparseable WAV (RIFF + garbage), pure silence, sub-0.3s,
+  fully-clipped, stereo, odd sample rate, and non-finite samples all return a well-formed degraded response; non-WAV
+  and empty payloads → 400; oversize → 422. Concurrent records stay isolated (one `SPEECH_ANALYZED` per learner).
+- **Remaining perf note** (not a bug): subprocess startup (~300ms, Python + parselmouth import) per request is inherent
+  to GPL-isolation-by-subprocess; a long-running speech service (FastAPI on a second port) would amortize it — a clean
+  Stage-2 optimization since feedback is deferred (batch processing is acceptable).
+
 ## Speech-layer known gaps (Stage 2)
 - The open Spanish **phoneme GOP scorer** (wav2vec2-xlsr-53-espeak-cv-ft → GOP → GOPT/E2E-R head) is scaffolded
   but not built; user-facing phoneme scores stay gated until a **Spanish human-rater benchmark** reaches
