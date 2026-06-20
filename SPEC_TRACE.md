@@ -162,6 +162,22 @@ via `subprocess` (`speech.cli`). Licenses: [LICENSES_SPEECH.md](LICENSES_SPEECH.
    verify the deterministic measurement plumbing (exact syllable/pause counts), NOT absolute pronunciation
    quality — which requires the Stage-2 Spanish human-rater benchmark (the gate that unlocks phoneme scores).
 
+## Speech-layer adversarial review (all 15 findings fixed)
+
+A 20-agent find→verify review over safety, license, security, privacy, and correctness confirmed 15 issues, all fixed:
+- **Critical/high — privacy retention.** The opt-in path left the raw WAV in the OS temp dir (unencrypted, no retention).
+  Fixed: raw audio is now ALWAYS discarded (fail-closed via the audited `speech.privacy.should_store_audio` with a
+  Stage-1 `RetentionPolicy(store_raw_audio=False)`); minors can never opt into training; consent audit records
+  `allow_training`; re-record also logs `AUDIO_DISCARDED`; the client collects `is_minor`/`allow_training`.
+- **Medium — correctness.** Phonological-contrast KC mastery was advancing on every recording from placeholder
+  pronunciation scores (no real phoneme evidence ⇒ always "correct"). Fixed: KC mastery writes are gated behind the
+  phoneme benchmark (`_PHONEME_ENABLED`), so Stage 1 surfaces contrast feedback but writes NO mastery without evidence.
+  The speech path now emits a `MEASUREMENT` event for the Goodhart harness; the re-record token is single-use; the
+  `improved` signal requires a genuine net gain.
+- License/security dimensions: confirmed openSMILE absent, GPL confined to the subprocess (`app/` never imports
+  parselmouth), subprocess args passed as a list (no shell injection), audio bounds + temp-file cleanup enforced.
++5 regression tests lock the critical fixes. See `tests/test_speech_e2e.py`.
+
 ## Speech-layer known gaps (Stage 2)
 - The open Spanish **phoneme GOP scorer** (wav2vec2-xlsr-53-espeak-cv-ft → GOP → GOPT/E2E-R head) is scaffolded
   but not built; user-facing phoneme scores stay gated until a **Spanish human-rater benchmark** reaches
